@@ -1,0 +1,75 @@
+{
+  "model_name": "MiniMax-M4",
+  "source_url": "https://arxiv.org/abs/2612.11484",
+  "hidden_size": 7168,
+  "num_layers": 68,
+  "num_attention_heads": 128,
+  "num_kv_heads": 1,
+  "head_dim": 256,
+  "first_k_dense": 4,
+  "vocab_size": null,
+  "context_length": 1000000,
+  "intermediate_size": null,
+  "expert_intermediate_size": 5120,
+  "num_experts": 384,
+  "active_experts": 4,
+  "shared_experts": 1,
+  "activation": "SwiGLU",
+  "norm_type": "RMSNorm",
+  "norm_placement": "pre-norm",
+  "rope": "RoPE, extended with YaRN (base not disclosed)",
+  "dtype": "fp8",
+  "attention_name": "MSA2 (MiniMax Sparse Attention 2)",
+  "attention_pattern": "sparse",
+  "attention_notes": "Main Branch: 16-token blocks, 2,048 tokens retrieved per query; values use the 192 non-rotary dims. Index Branch: 16 query heads over one key head (dim 128), keys pooled 4x. 8-bit KV cache, one 16-token block per 4 KiB SSD page (MFlashKV).",
+  "layer_overrides": {
+    "0": {
+      "attention_name": "MSA2 (no indexer lookahead)",
+      "attention_notes": "The first two layers omit indexer lookahead."
+    },
+    "1": {
+      "attention_name": "MSA2 (no indexer lookahead)",
+      "attention_notes": "The first two layers omit indexer lookahead."
+    }
+  },
+  "vision": {
+    "name": "MiniMax ViT",
+    "num_layers": 32,
+    "params": 631000000,
+    "activation": "GELU",
+    "norm_type": "LayerNorm",
+    "norm_placement": "pre-norm",
+    "rope": "3D RoPE",
+    "notes": "ViT-H backbone dimensions, about 631M parameters. 2x14x14 spatio-temporal patches are merged 2x2 into language-model tokens; self-attention is bidirectional within each visual segment."
+  },
+  "reported_total_params": 2740000000000,
+  "reported_active_params": 66000000000,
+  "evidence": {
+    "hidden_size": "M4 has a hidden size of 7,168 and comprises 68 layers, of which the first four are dense layers.",
+    "num_layers": "M4 has a hidden size of 7,168 and comprises 68 layers, of which the first four are dense layers.",
+    "first_k_dense": "M4 has a hidden size of 7,168 and comprises 68 layers, of which the first four are dense layers.",
+    "num_attention_heads": "Each attention layer uses 128 query heads and a single KV head with a head dimension of 256",
+    "num_kv_heads": "Each attention layer uses 128 query heads and a single KV head with a head dimension of 256",
+    "head_dim": "Each attention layer uses 128 query heads and a single KV head with a head dimension of 256",
+    "num_experts": "Each MoE layer comprises 384 routed experts with top-4 routing alongside one shared expert, where each expert has an FFN intermediate size of 5,120.",
+    "active_experts": "Each MoE layer comprises 384 routed experts with top-4 routing alongside one shared expert, where each expert has an FFN intermediate size of 5,120.",
+    "shared_experts": "Each MoE layer comprises 384 routed experts with top-4 routing alongside one shared expert, where each expert has an FFN intermediate size of 5,120.",
+    "expert_intermediate_size": "Each MoE layer comprises 384 routed experts with top-4 routing alongside one shared expert, where each expert has an FFN intermediate size of 5,120.",
+    "context_length": "2.74T total parameters, 66B active parameters per token, and a 1M-token context window",
+    "reported_total_params": "2.74T total parameters, 66B active parameters per token, and a 1M-token context window",
+    "reported_active_params": "2.74T total parameters, 66B active parameters per token, and a 1M-token context window",
+    "attention": "All attention layers adopt MSA2, with the first two layers omitting indexer lookahead.",
+    "norm": "We use zero-centered RMSNorm and apply weight decay to the QK-Norm parameters.",
+    "activation": "A SwiGLU routed expert processing",
+    "dtype": "Sparse attention uses FP8 E4M3 qkv without block scaling.",
+    "rope": "The context window is extended with YaRN",
+    "vision": "encoded by a 32-layer ViT with 3D RoPE"
+  },
+  "training_specs": {
+    "optimizer": "Muon for all 2D backbone matrices, combined with per-head QK-Norm (\"We combine Muon with per-head QK-Norm\"); AdamW for everything else (\"These exceptions and non-matrix parameters use AdamW\").",
+    "precision": "Quantization-aware training from the 1M-token mid-training stage through SFT and RL (\"starting from the 1M-token mid-training stage and continuing through SFT and RL\"). Routed experts in block-scaled FP4 (\"Linear transformations in routed MoE experts use block-scaled FP4 quantization\"), attention projections and shared-expert linears in FP8, BF16 backward GEMMs, 8-bit KV cache.",
+    "schedule": "Warmup-Stable-Decay, peak LR 2e-4, weight decay 0.1 (\"learning-rate schedule with a peak learning rate of 2\\times 10^{-4} and a weight decay of 0.1\"). Pre-training at 24K, then mid-training stages at 192K and 1M context.",
+    "post_training": "SFT cold-start, then 28 domain-specialized RL experts trained in parallel and consolidated by multi-teacher on-policy distillation (\"train 28 domain-specialized RL experts in parallel across multiple clusters, followed by multi-teacher on-policy distillation (MOPD)\").",
+    "notes": "Mid-training and RL amount to 20% and 21% of the pre-training compute budget (\"mid-training and RL amount to 20% and 21% of the pre-training compute budget\")."
+  }
+}

@@ -1,0 +1,381 @@
+{
+  "model_name": "Qwen/Qwen3-30B-A3B",
+  "source_type": "huggingface",
+  "summary": "Qwen/Qwen3-30B-A3B is a 48-layer Mixture-of-Experts transformer with hidden size 2,048, 32 attention heads over 4 KV heads and a 40,960-token context window. It holds 30.53B parameters in total, of which 3.35B (11.0%) are active per token. Each MoE layer routes every token to 8 of 128 experts. Vocabulary: 151,936 tokens.",
+  "metrics": {
+    "total_params": 30532122624,
+    "active_params": 3353032704,
+    "num_layers": 48,
+    "hidden_size": 2048,
+    "vocab_size": 151936,
+    "context_length": 40960,
+    "kv_cache_bytes_per_token": 98304,
+    "num_attention_heads": 32,
+    "num_kv_heads": 4,
+    "head_dim": 128,
+    "num_experts": 128,
+    "active_experts": 8,
+    "shared_experts": null,
+    "dense_layers": 0,
+    "moe_layers": 48,
+    "dtype": "bfloat16",
+    "params_source": "safetensors_index",
+    "total_params_computed": 30532122624,
+    "active_params_computed": 3353032704,
+    "kv_cache_formula": "2 x num_layers x num_kv_heads x head_dim x 2 byte(s)  (K and V)",
+    "kv_cache_dtype": "bfloat16"
+  },
+  "layer_groups": [
+    {
+      "id": "embedding",
+      "name": "Token Embedding",
+      "layer_indices": [],
+      "block_type": "embedding",
+      "attention": {
+        "type": "none",
+        "pattern": "none",
+        "num_heads": null,
+        "num_kv_heads": null,
+        "head_dim": null,
+        "rope_type": null,
+        "window_size": null,
+        "explanation": "No attention sub-layer in this block."
+      },
+      "ffn": {
+        "type": "dense",
+        "activation": "n/a",
+        "num_experts": null,
+        "active_experts": null,
+        "shared_experts": null,
+        "intermediate_size": null,
+        "explanation": "No feed-forward sub-layer in this block."
+      },
+      "norm": {
+        "type": "none",
+        "placement": "pre-norm"
+      },
+      "tensor_flow": [
+        {
+          "key": "embed",
+          "stage": "Token embedding lookup",
+          "input_shape": "[B, S]",
+          "output_shape": "[B, S, 2048]",
+          "note": "vocabulary 151,936 x 2048"
+        }
+      ],
+      "equations": [
+        {
+          "label": "Embedding",
+          "formula": "h_0 = Embedding[input_ids]"
+        }
+      ],
+      "param_count": 311164928,
+      "active_param_count": 311164928,
+      "repeat": 1,
+      "dtype": "bfloat16"
+    },
+    {
+      "id": "layers_0_47",
+      "name": "MoE Transformer Blocks x48 (layers 0-47)",
+      "layer_indices": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47
+      ],
+      "block_type": "moe_transformer",
+      "attention": {
+        "type": "GQA (grouped-query attention)",
+        "pattern": "causal",
+        "num_heads": 32,
+        "num_kv_heads": 4,
+        "head_dim": 128,
+        "rope_type": "RoPE (theta=1,000,000)",
+        "window_size": null,
+        "explanation": "Grouped-query attention: 32 query heads share 4 KV heads (8 queries per KV head, head dim 128), so each token caches 2 x 4 x 128 = 1,024 values per layer. Positions are encoded with RoPE (theta=1,000,000). Per-head QK-Norm is applied to queries and keys before RoPE."
+      },
+      "ffn": {
+        "type": "moe",
+        "activation": "SwiGLU",
+        "num_experts": 128,
+        "active_experts": 8,
+        "shared_experts": null,
+        "intermediate_size": 768,
+        "explanation": "Mixture-of-Experts: a linear router (2048 -> 128) selects 8 of 128 routed experts per token. Each expert is a SwiGLU FFN 2048 -> 768 -> 2048 (4,718,592 params). Active FFN params per token: 38,010,880 of 604,241,920 (6.3%)."
+      },
+      "norm": {
+        "type": "RMSNorm",
+        "placement": "pre-norm"
+      },
+      "tensor_flow": [
+        {
+          "key": "input",
+          "stage": "Residual stream in",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 2048]",
+          "note": "hidden states from the previous layer"
+        },
+        {
+          "key": "attn_norm",
+          "stage": "RMSNorm (pre-attention)",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 2048]",
+          "note": "normalises each token vector"
+        },
+        {
+          "key": "q_proj",
+          "stage": "q_proj",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 4096]",
+          "note": "32 query heads x 128"
+        },
+        {
+          "key": "k_proj",
+          "stage": "k_proj",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 512]",
+          "note": "4 KV heads x 128 - cached per token"
+        },
+        {
+          "key": "v_proj",
+          "stage": "v_proj",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 512]",
+          "note": "cached per token"
+        },
+        {
+          "key": "rope",
+          "stage": "RoPE + head split",
+          "input_shape": "[B, S, 4096]",
+          "output_shape": "q: [B, 32, S, 128]  k: [B, 4, S, 128]",
+          "note": "rotary position embedding"
+        },
+        {
+          "key": "attn_scores",
+          "stage": "Attention scores",
+          "input_shape": "q: [B, 32, S, 128]",
+          "output_shape": "[B, H, S, S]",
+          "note": "no mask"
+        },
+        {
+          "key": "o_proj",
+          "stage": "o_proj",
+          "input_shape": "[B, S, 4096]",
+          "output_shape": "[B, S, 2048]",
+          "note": "heads concatenated, mixed back to the residual width"
+        },
+        {
+          "key": "residual_1",
+          "stage": "Residual add",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 2048]",
+          "note": "attention output added back to the stream"
+        },
+        {
+          "key": "ffn_norm",
+          "stage": "RMSNorm (pre-FFN)",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 2048]",
+          "note": "second normalisation"
+        },
+        {
+          "key": "router",
+          "stage": "Router logits",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 128]",
+          "note": "softmax over 128 experts, keep top-8"
+        },
+        {
+          "key": "experts",
+          "stage": "Top-8 routed experts",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 768]",
+          "note": "each expert: SwiGLU FFN 2048 -> 768 -> 2048"
+        },
+        {
+          "key": "ffn_out",
+          "stage": "Weighted expert sum",
+          "input_shape": "[B, S, 768]",
+          "output_shape": "[B, S, 2048]",
+          "note": "router-weighted combination of expert outputs"
+        },
+        {
+          "key": "residual_2",
+          "stage": "Residual add -> layer output",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 2048]",
+          "note": "FFN output added back to the stream"
+        }
+      ],
+      "equations": [
+        {
+          "label": "Attention",
+          "formula": "Attn(Q, K, V) = softmax(Q·Kᵀ / √d_k + M) · V"
+        },
+        {
+          "label": "GQA",
+          "formula": "K, V repeated 8x so 32 query heads share 4 KV heads"
+        },
+        {
+          "label": "Causal mask",
+          "formula": "M[i, j] = -inf  if  j > i"
+        },
+        {
+          "label": "RMSNorm",
+          "formula": "RMSNorm(x) = x / √(mean(x²) + eps) ⊙ γ"
+        },
+        {
+          "label": "Router",
+          "formula": "g = softmax(W_router · x)    keep top-8 of 128"
+        },
+        {
+          "label": "MoE",
+          "formula": "y = Σ_(i in top-8) g_i · E_i(x)"
+        },
+        {
+          "label": "Expert",
+          "formula": "E_i(x) = W_down( act(W_gate·x) ⊙ W_up·x )   [2048 -> 768 -> 2048]"
+        }
+      ],
+      "param_count": 29909790720,
+      "active_param_count": 2730700800,
+      "repeat": 48,
+      "dtype": "bfloat16"
+    },
+    {
+      "id": "lm_head",
+      "name": "Final Norm + LM Head",
+      "layer_indices": [],
+      "block_type": "lm_head",
+      "attention": {
+        "type": "none",
+        "pattern": "none",
+        "num_heads": null,
+        "num_kv_heads": null,
+        "head_dim": null,
+        "rope_type": null,
+        "window_size": null,
+        "explanation": "No attention sub-layer in this block."
+      },
+      "ffn": {
+        "type": "dense",
+        "activation": "n/a",
+        "num_experts": null,
+        "active_experts": null,
+        "shared_experts": null,
+        "intermediate_size": null,
+        "explanation": "No feed-forward sub-layer in this block."
+      },
+      "norm": {
+        "type": "RMSNorm",
+        "placement": "pre-norm"
+      },
+      "tensor_flow": [
+        {
+          "key": "final_norm",
+          "stage": "RMSNorm (final)",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 2048]",
+          "note": "last normalisation of the residual stream"
+        },
+        {
+          "key": "lm_head",
+          "stage": "LM head projection",
+          "input_shape": "[B, S, 2048]",
+          "output_shape": "[B, S, 151936]",
+          "note": "logits over the vocabulary"
+        },
+        {
+          "key": "softmax",
+          "stage": "Softmax / sampling",
+          "input_shape": "[B, S, 151936]",
+          "output_shape": "[B, S, 151936]",
+          "note": "next-token probabilities"
+        }
+      ],
+      "equations": [
+        {
+          "label": "LM head",
+          "formula": "logits = RMSNorm(h_L) · W_lm_headᵀ"
+        },
+        {
+          "label": "Next token",
+          "formula": "p(next) = softmax(logits / T)"
+        }
+      ],
+      "param_count": 311166976,
+      "active_param_count": 311166976,
+      "repeat": 1,
+      "dtype": "bfloat16"
+    }
+  ],
+  "training_specs": {
+    "optimizer": "Not disclosed",
+    "precision": "Not disclosed",
+    "schedule": "Not disclosed",
+    "post_training": "Not disclosed",
+    "notes": "Not disclosed"
+  },
+  "source": {
+    "model_id": "Qwen/Qwen3-30B-A3B",
+    "url": null,
+    "revision": "ad44e777bcd18fa416d9da3bd8f70d33ebb85d39",
+    "readme_url": "https://huggingface.co/Qwen/Qwen3-30B-A3B",
+    "title": null,
+    "files_fetched": [
+      "README.md",
+      "config.json",
+      "generation_config.json",
+      "model.safetensors.index.json"
+    ],
+    "evidence": {}
+  },
+  "generator": "preset",
+  "generated_at": "2026-12-11T19:55:32+00:00",
+  "warnings": [],
+  "cache_hit": false
+}

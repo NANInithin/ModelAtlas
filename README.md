@@ -1,0 +1,157 @@
+# ModelAtlas
+
+ModelAtlas turns a Hugging Face model id and/or a technical blog / arXiv URL into three views of that model:
+
+1. **Macro mindmap** - the whole spine in React Flow, with expandable layer groups and a colour-coded mini-map of every layer.
+2. **Forward-pass inspector** - an animated, step-by-step walk through one layer (norm, QKV + RoPE, attention pattern, residual, MoE router, activation curve).
+3. **Infographic poster** - a self-contained dark-mode poster with PNG (2x) and SVG export.
+
+The design rule is *deterministic math first*: every number on screen (parameter counts, tensor shapes, KV-cache bytes) is computed in Python from `config.json` and the safetensors index. The LLM only writes prose, and training details are quoted from the source or marked "Not disclosed".
+
+## Quick start
+
+```bash
+cd /home/naninithin/Documents/ModelAtlas
+
+# backend environment (uv)
+uv venv .venv --python 3.12
+uv pip install --python .venv/bin/python -r backend/requirements.txt
+
+# optional: point ModelAtlas at any OpenAI-compatible LLM endpoint (see below)
+cp .env.example .env
+
+# frontend
+(cd frontend && npm install)
+
+# run both servers
+./scripts/dev.sh
+```
+
+Then open <http://localhost:5173>. The backend listens on <http://127.0.0.1:8000>.
+
+To run them separately:
+
+```bash
+.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
+(cd frontend && npm run dev)
+```
+
+## What works without an LLM endpoint
+
+- **Hugging Face models**: fully analysed. Parameter counts, layer groups, tensor shapes and KV cache are computed in Python; the summary and explanations fall back to deterministic templates.
+- **Presets**: three pre-cached models are bundled with the frontend, so the UI is usable even with the backend offline.
+- **Paper / blog URLs**: need an LLM endpoint (`LLM_BASE_URL` + `LLM_MODEL`). Hyperparameters are extracted by the model and every extracted value must be backed by a verbatim quote from the fetched text; without an endpoint the request returns HTTP 503.
+
+## How the numbers are produced
+
+| Quantity | Source |
+| --- | --- |
+| Total parameters | `model.safetensors.index.json` when it agrees with the config formula within 1%, otherwise the formula (with a warning) |
+| Active parameters | embedding + every attention block + top-k routed experts + shared experts + router + dense FFNs + final norm + untied LM head |
+| Per-layer tensor shapes | `hidden_size`, head counts, `head_dim`, `intermediate_size`, MLA ranks and expert counts from `config.json` |
+| KV cache per token | `2 x layers x kv_heads x head_dim x bytes`; for MLA, `layers x (kv_lora_rank + qk_rope_head_dim) x bytes` |
+| Layer groups | consecutive layers are merged while their block type, attention and FFN configuration are identical; dense / MoE / sparse-attention / vision / embedding / LM head stay separate |
+
+The LLM (any OpenAI-compatible chat completions endpoint, selected with `LLM_BASE_URL` and `LLM_MODEL`) receives those verified numbers and may only return prose: the summary, per-group explanations, tensor-flow notes and training specs. Its output has no numeric fields, and `merge_narrative` copies the prose onto the deterministic skeleton without touching numbers or group names.
+
+Training specs (optimizer, precision, schedule, post-training, notes) are accepted only when the value embeds a verbatim quote from the full source text; otherwise the field is reset to `Not disclosed` and a warning is recorded.
+
+## API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/health` | status, whether an LLM endpoint is configured and which, preset count |
+| GET | `/api/presets` | preset summaries |
+| GET | `/api/presets/{id}` | a full pre-cached `ArchitectureSpec` |
+| POST | `/api/analyze` | `{ "model_id": "Qwen/Qwen3-30B-A3B" }`, `{ "url": "https://arxiv.org/abs/..." }` or both; `force_refresh` bypasses the cache |
+| DELETE | `/api/cache` | drop compiled specs |
+
+## Environment variables
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LLM_BASE_URL` | empty | OpenAI-compatible base URL, e.g. `https://api.openai.com/v1` or `http://127.0.0.1:11434/v1`. Together with `LLM_MODEL` it enables the narrative and paper extraction |
+| `LLM_MODEL` | empty | model id sent to that endpoint |
+| `LLM_API_KEY` | empty | API key, optional so keyless local servers (Ollama, llama.cpp, vLLM) work. Never stored in code; read from the environment or a local `.env` |
+| `LLM_JSON_MODE` | `auto` | `auto` tries `response_format=json_object` and retries without it; `on` / `off` force one behaviour |
+| `LLM_REASONING_EFFORT` | empty | reasoning effort; sent only when set, because most providers reject it |
+| `LLM_TIMEOUT` | `300` | request timeout in seconds |
+| `HF_TOKEN` | empty | Optional Hugging Face token (rate limits, gated repos) |
+| `MODELATLAS_CACHE_DIR` | `./cache` | local cache root |
+| `MODELATLAS_CORS_ORIGINS` | localhost 5173 / 4173 | comma-separated allowed origins |
+
+There is no built-in provider: with `LLM_BASE_URL` and `LLM_MODEL` empty the app runs in deterministic mode. MiniMax is one of the compatible providers:
+
+```bash
+LLM_BASE_URL=https://api.minimax.io/v1
+LLM_MODEL=MiniMax-M4
+LLM_API_KEY=...
+```
+
+The older `MINIMAX_*` variables are still read as deprecated per-variable fallbacks (`LLM_*` wins).
+
+## Caching
+
+`./cache/` holds three directories:
+
+- `hf/` - the lightweight Hugging Face files that were fetched
+- `urls/` - extracted text of fetched pages / PDFs, keyed by URL hash
+- `specs/` - compiled `ArchitectureSpec` JSON, keyed by `sha256(CACHE_VERSION | model_id | url)`
+
+A repeated analyze request is served from `specs/` in well under a second and is flagged with `cache_hit: true`.
+
+## Zero weight downloads
+
+Only `config.json`, `model.safetensors.index.json`, `README.md` and the `modeling_*.py` files referenced by `auto_map` are fetched. A deny-list of weight extensions (`.safetensors`, `.bin`, `.pt`, `.gguf`, `.onnx`, ...) is checked before every download, so a weight file can never be requested.
+
+## Presets
+
+| Id | Model | Source |
+| --- | --- | --- |
+| `qwen3-30b-a3b` | Qwen/Qwen3-30B-A3B | Hugging Face metadata |
+| `deepseek-v3` | deepseek-ai/DeepSeek-V3 | Hugging Face metadata |
+| `minimax-m4` | MiniMax-M4 | hyperparameters quoted from its technical report, each quote verified against the fetched text |
+
+Regenerate them with:
+
+```bash
+.venv/bin/python -m backend.scripts.build_presets
+```
+
+This rewrites `backend/presets/` and copies the result into `frontend/src/presets/`.
+
+## Tests
+
+```bash
+.venv/bin/python -m pytest backend/tests -q
+(cd frontend && npm run build)      # tsc -b && vite build
+```
+
+## Project layout
+
+```text
+backend/
+  main.py              FastAPI app: /api/analyze, /api/presets, /api/health, /api/cache
+  ingestor.py          zero-weight-download Hugging Face fetcher + URL / PDF text extraction
+  analyzer.py          deterministic parameter, shape and KV-cache maths
+  compiler.py          OpenAI-compatible LLM call, JSON repair, narrative merge
+  grounding.py         quote verification for training specs and paper evidence
+  schemas.py           pydantic models (ArchitectureSpec and friends)
+  presets/             pre-cached demo specs (+ sources/ for the paper preset)
+  scripts/             build_presets.py
+  tests/               pytest suite
+frontend/
+  src/App.tsx          search bar, preset chips, mode switcher, model header
+  src/types.ts         TypeScript mirror of ArchitectureSpec
+  src/lib/             api client, formatting, theme, activation curves, poster SVG builder
+  src/components/      MacroMindmap, LayerInspector, InfographicPoster, LayerDetailDrawer
+  src/presets/         bundled preset JSON (works with the backend offline)
+scripts/dev.sh         start backend + frontend
+cache/                 local caches
+```
+
+## Known limits
+
+- The paper / blog path needs an LLM endpoint (`LLM_BASE_URL` + `LLM_MODEL`); it is not available in deterministic mode.
+- Providers disagree on optional request parameters. The compiler starts with the richest request and drops whatever the server rejects (`response_format`, `reasoning_effort`, `max_completion_tokens` swapped for `max_tokens`, `temperature`), and it reads the reply from `content`, content parts or `reasoning_content`.
+- Poster text metrics are measured in the browser, so line breaks can shift slightly between operating systems.

@@ -1,0 +1,17 @@
+[
+  {
+    "id": "qwen3-30b-a3b",
+    "file": "qwen3-30b-a3b.json",
+    "description": "48-layer MoE, 128 experts, top-8 routing, GQA"
+  },
+  {
+    "id": "deepseek-v3",
+    "file": "deepseek-v3.json",
+    "description": "61 layers, MLA latent KV cache, 256 experts, top-8 + 1 shared"
+  },
+  {
+    "id": "minimax-m4",
+    "file": "minimax-m4.json",
+    "description": "68 layers, MSA2 sparse attention, 384 experts, top-4 + 1 shared"
+  }
+]

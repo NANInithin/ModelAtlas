@@ -1,0 +1,40 @@
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Secrets: never commit real keys. .env.example is the template.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local caches (HF metadata, fetched URLs, compiled specs)
+cache/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Verification scratch space (Playwright harness, mock endpoint, screenshots)
+.verify/
+
+# Logs and OS / editor cruft
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

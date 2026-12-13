@@ -1,0 +1,180 @@
+"""FastAPI application: /api/analyze, /api/presets, /api/health, /api/cache.
+
+Run from the project root:
+
+    .venv/bin/uvicorn backend.main:app --reload --port 8000
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+
+from . import config as settings
+from .compiler import compile_spec
+from .errors import ModelAtlasError
+from .schemas import AnalyzeRequest, ArchitectureSpec, PresetSummary
+
+log = logging.getLogger("modelatlas")
+
+# Bump to invalidate every cached spec (e.g. after changing prompts or math).
+CACHE_VERSION = "1"
+MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][\w.\-]*(?:/[A-Za-z0-9][\w.\-]*)?$")
+PRESET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9\-]*$")
+URL_RE = re.compile(r"^https?://\S+$", re.I)
+
+app = FastAPI(
+    title="ModelAtlas API",
+    version="0.1.0",
+    description=(
+        "Compiles a Hugging Face model id and/or a paper / blog URL into a verified ArchitectureSpec: "
+        "exact parameter counts, per-layer tensor shapes and KV-cache bytes are computed in Python; "
+        "the LLM only adds prose."
+    ),
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+
+def _normalize_model_id(raw: str) -> str:
+    value = raw.strip()
+    value = re.sub(r"^https?://(?:www\.)?(?:huggingface\.co|hf\.co)/", "", value, flags=re.I)
+    value = value.split("?")[0].split("#")[0].strip("/")
+    if value.lower().startswith("models/"):
+        value = value[len("models/") :]
+    if not MODEL_ID_RE.match(value):
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{raw}' is not a valid Hugging Face model id (expected something like Qwen/Qwen3-30B-A3B).",
+        )
+    return value
+
+
+def _normalize_url(raw: str) -> str:
+    value = raw.strip()
+    if not URL_RE.match(value):
+        raise HTTPException(status_code=400, detail=f"'{raw}' is not a valid http(s) URL.")
+    return value
+
+
+def _cache_path(model_id: Optional[str], url: Optional[str]) -> Path:
+    key = "|".join([CACHE_VERSION, model_id or "", url or ""])
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    name = (model_id or "url").replace("/", "__") + "-" + digest
+    return settings.SPEC_CACHE_DIR / f"{name}.json"
+
+
+def _manifest() -> list[dict[str, str]]:
+    path = settings.PRESETS_DIR / "index.json"
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return [entry for entry in data if isinstance(entry, dict) and entry.get("id")]
+
+
+def _load_preset(preset_id: str) -> ArchitectureSpec:
+    if not PRESET_ID_RE.match(preset_id):
+        raise HTTPException(status_code=400, detail="Invalid preset id.")
+    path = settings.PRESETS_DIR / f"{preset_id}.json"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"Unknown preset '{preset_id}'.")
+    return ArchitectureSpec.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "llm_configured": settings.llm_configured(),
+        "model": settings.LLM_MODEL,
+        "base_url": settings.LLM_BASE_URL,
+        "api_key_set": bool(settings.LLM_API_KEY),
+        "presets": len(_manifest()),
+        "cache_dir": str(settings.CACHE_DIR),
+    }
+
+
+@app.get("/api/presets", response_model=list[PresetSummary])
+def list_presets() -> list[PresetSummary]:
+    summaries: list[PresetSummary] = []
+    for entry in _manifest():
+        spec = _load_preset(entry["id"])
+        summaries.append(
+            PresetSummary(
+                id=entry["id"],
+                model_name=spec.model_name,
+                source_type=spec.source_type,
+                description=entry.get("description", ""),
+                total_params=spec.metrics.total_params,
+                active_params=spec.metrics.active_params,
+                num_layers=spec.metrics.num_layers,
+                generator=spec.generator,
+            )
+        )
+    return summaries
+
+
+@app.get("/api/presets/{preset_id}", response_model=ArchitectureSpec)
+def get_preset(preset_id: str) -> ArchitectureSpec:
+    return _load_preset(preset_id)
+
+
+@app.post("/api/analyze", response_model=ArchitectureSpec)
+def analyze(request: AnalyzeRequest) -> ArchitectureSpec:
+    model_id = _normalize_model_id(request.model_id) if request.model_id else None
+    url = _normalize_url(request.url) if request.url else None
+    if not model_id and not url:
+        raise HTTPException(
+            status_code=400, detail="Provide a Hugging Face model id and/or a paper / blog URL."
+        )
+    settings.ensure_dirs()
+    path = _cache_path(model_id, url)
+    if path.exists() and not request.force_refresh:
+        try:
+            spec = ArchitectureSpec.model_validate_json(path.read_text(encoding="utf-8"))
+            spec.cache_hit = True
+            return spec
+        except Exception as exc:  # stale or corrupt entry: recompile
+            log.warning("Ignoring unreadable cache entry %s: %s", path, exc)
+
+    try:
+        spec = compile_spec(model_id=model_id, url=url)
+    except ModelAtlasError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except Exception as exc:
+        log.exception("Analysis failed for model_id=%s url=%s", model_id, url)
+        raise HTTPException(status_code=500, detail=f"Analysis failed: {type(exc).__name__}: {exc}") from exc
+
+    path.write_text(spec.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    return spec
+
+
+@app.delete("/api/cache")
+def clear_cache() -> dict[str, int]:
+    settings.ensure_dirs()
+    removed = 0
+    for path in settings.SPEC_CACHE_DIR.glob("*.json"):
+        path.unlink(missing_ok=True)
+        removed += 1
+    return {"removed": removed}
+
+
+if __name__ == "__main__":  # pragma: no cover
+    import uvicorn
+
+    uvicorn.run("backend.main:app", host="127.0.0.1", port=8000, reload=True)

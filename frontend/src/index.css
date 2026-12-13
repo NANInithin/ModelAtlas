@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+@theme {
+  --color-atlas-bg: #09090b;
+  --color-atlas-panel: #0e0e11;
+  --color-atlas-raised: #141417;
+  --color-atlas-line: #27272a;
+  --color-atlas-attention: #22d3ee;
+  --color-atlas-moe: #a78bfa;
+  --color-atlas-dense: #34d399;
+  --color-atlas-norm: #fbbf24;
+  --color-atlas-vision: #fb7185;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: #09090b;
+  color: #e4e4e7;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Subtle dot grid used behind the mindmap and the inspector canvas. */
+.atlas-grid {
+  background-color: #09090b;
+  background-image: radial-gradient(rgba(113, 113, 122, 0.28) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+/* Thin, dark scrollbars. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #3f3f46 transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #3f3f46;
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}

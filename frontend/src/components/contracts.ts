@@ -1,0 +1,43 @@
+import type { ArchitectureSpec } from '../types';
+
+/** What the user is currently looking at: a group and, optionally, one layer of it. */
+export interface Selection {
+  groupId: string;
+  /** null for groups that are not part of the numbered stack (embedding, vision, lm_head). */
+  layerIndex: number | null;
+}
+
+/** Mode 1 - React Flow macro mindmap. */
+export interface MacroMindmapProps {
+  spec: ArchitectureSpec;
+  selection: Selection | null;
+  /** Node clicked: highlight it and open the detail drawer. */
+  onSelect: (selection: Selection) => void;
+  /** "Inspect forward pass" requested: App switches to Mode 2 for this selection. */
+  onInspect: (selection: Selection) => void;
+}
+
+/** Mode 2 - animated forward-pass inspector. */
+export interface LayerInspectorProps {
+  spec: ArchitectureSpec;
+  selection: Selection | null;
+  /** The user picked another group / layer inside the inspector. */
+  onChangeSelection: (selection: Selection) => void;
+  /** Open the detail drawer for the current selection. */
+  onOpenDetails: (selection: Selection) => void;
+}
+
+/** Side panel with math, activation curve and tensor shapes. */
+export interface LayerDetailDrawerProps {
+  spec: ArchitectureSpec;
+  selection: Selection | null;
+  open: boolean;
+  onClose: () => void;
+  onInspect: (selection: Selection) => void;
+  onSelect: (selection: Selection) => void;
+}
+
+/** Mode 3 - dark-mode infographic poster with PNG / SVG export. */
+export interface InfographicPosterProps {
+  spec: ArchitectureSpec;
+}
