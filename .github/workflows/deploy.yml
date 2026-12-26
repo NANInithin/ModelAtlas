@@ -1,0 +1,156 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - "deploy/**"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+# Never cancel a deploy half-way: the server-side script switches the live
+# symlink and restarts the service, so an interrupted run leaves the host in
+# an unknown state. Concurrent runs queue instead.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# Host-specific values. Reconcile these with the shared-infra runbook; the
+# secrets (SSH_HOST, SSH_USER, SSH_PRIVATE_KEY, SSH_KNOWN_HOSTS, optional
+# SSH_PORT) live in the `production` environment.
+env:
+  APP_ROOT: /srv/modelatlas
+  SERVICE: modelatlas-api.service
+  SITE_URL: https://modelatlas.naninithin.me
+  HEALTH_URL: http://127.0.0.1:8000/api/health
+
+jobs:
+  ci:
+    # The same suite CI runs on pull requests, not a copy of it.
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: build release
+    needs: ci
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+        working-directory: frontend
+      - name: Build
+        run: npm run build
+        working-directory: frontend
+      - name: Validate the static output
+        run: |
+          set -euo pipefail
+          test -s frontend/dist/index.html
+          unwanted="$(find frontend/dist \( -name '.env*' -o -name '*.map' -o -name 'package.json' -o -name 'node_modules' -o -type l \) -print -quit)"
+          if [ -n "$unwanted" ]; then
+            echo "::error::Static output contains a source, environment, source-map, dependency or symlink entry: $unwanted"
+            exit 1
+          fi
+      - name: Package the release
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/release"
+          rm -rf "$stage"
+          mkdir -p "$stage/frontend"
+          cp -R backend "$stage/backend"
+          cp -R frontend/dist "$stage/frontend/dist"
+          rm -rf "$stage/backend/tests"
+          find "$stage" -name '__pycache__' -type d -prune -exec rm -rf {} +
+          find "$stage" -name '*.pyc' -delete
+          printf '%s\n' "$GITHUB_SHA" > "$stage/REVISION"
+          tar -C "$stage" -czf "$RUNNER_TEMP/modelatlas-$GITHUB_SHA.tar.gz" backend frontend REVISION
+      - name: Upload the release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ github.sha }}
+          path: ${{ runner.temp }}/modelatlas-${{ github.sha }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  deploy:
+    name: deploy to production
+    needs: build
+    # Only main ever reaches the host, including on a manual dispatch that was
+    # started from a feature branch.
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://modelatlas.naninithin.me
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Download the tested release
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-${{ github.sha }}
+          path: ${{ runner.temp }}/release
+      - name: Start the SSH agent
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test -n "$SSH_PRIVATE_KEY" || { echo "::error::SSH_PRIVATE_KEY secret is not set"; exit 1; }
+          test -n "$SSH_KNOWN_HOSTS" || { echo "::error::SSH_KNOWN_HOSTS secret is not set"; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          eval "$(ssh-agent -s)" > /dev/null
+          printf '%s\n' "$SSH_PRIVATE_KEY" | ssh-add - > /dev/null
+          {
+            echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK"
+            echo "SSH_AGENT_PID=$SSH_AGENT_PID"
+          } >> "$GITHUB_ENV"
+      - name: Upload the release to the host
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          set -euo pipefail
+          test -n "$SSH_HOST" || { echo "::error::SSH_HOST secret is not set"; exit 1; }
+          test -n "$SSH_USER" || { echo "::error::SSH_USER secret is not set"; exit 1; }
+          port="${SSH_PORT:-22}"
+          ssh -p "$port" "$SSH_USER@$SSH_HOST" "mkdir -p '$APP_ROOT/incoming'"
+          scp -P "$port" "$RUNNER_TEMP/release/modelatlas-$GITHUB_SHA.tar.gz" "$SSH_USER@$SSH_HOST:$APP_ROOT/incoming/"
+      - name: Activate the release
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+        run: |
+          set -euo pipefail
+          port="${SSH_PORT:-22}"
+          ssh -p "$port" "$SSH_USER@$SSH_HOST" \
+            "bash -s -- '$APP_ROOT/incoming/modelatlas-$GITHUB_SHA.tar.gz' '$APP_ROOT' '$SERVICE' '$HEALTH_URL'" \
+            < deploy/remote-deploy.sh
+      - name: Verify the public site
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 12); do
+            if curl -fsS --max-time 10 "$SITE_URL/api/health"; then
+              echo
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::$SITE_URL/api/health did not answer; check DNS and the Caddy site snippet"
+          exit 1

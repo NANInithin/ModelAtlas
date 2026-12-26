@@ -1,0 +1,25 @@
+# Caddy site snippet for modelatlas.naninithin.me.
+#
+# Install once into the shared Caddy configuration (the runbook decides where,
+# for example /etc/caddy/sites.d/modelatlas.caddy), validate and reload Caddy.
+# Deployments never touch Caddy: the site root is the symlink the deploy flips,
+# and the API is a local reverse proxy.
+modelatlas.naninithin.me {
+	encode zstd gzip
+
+	root * /srv/modelatlas/current/frontend/dist
+
+	@api path /api /api/*
+	handle @api {
+		reverse_proxy 127.0.0.1:8000
+	}
+
+	# Vite fingerprints these filenames, so they can be cached forever.
+	@assets path /assets/*
+	header @assets Cache-Control "public, max-age=31536000, immutable"
+
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
+}
