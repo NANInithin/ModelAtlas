@@ -1,0 +1,23 @@
+services:
+  app:
+    image: ${MODELATLAS_IMAGE:?Set MODELATLAS_IMAGE}
+    restart: unless-stopped
+    env_file: ${MODELATLAS_ENV_FILE:?Set MODELATLAS_ENV_FILE}
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - cache:/var/lib/modelatlas
+    networks:
+      edge:
+        aliases: [modelatlas-production]
+
+volumes:
+  cache:
+
+networks:
+  edge:
+    external: true
+    name: agentkeireki-edge

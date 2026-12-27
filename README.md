@@ -140,6 +140,10 @@ This rewrites `backend/presets/` and copies the result into `frontend/src/preset
 (cd frontend && npm run build)      # tsc -b && vite build
 ```
 
+## Deploy to UpCloud
+
+CI publishes the tested container to GHCR on pushes to `main`. The manual production workflow connects to UpCloud over Tailscale and deploys that verified image to the shared Caddy network. See the [deployment runbook](deploy/README.md).
+
 ## Project layout
 
 ```text

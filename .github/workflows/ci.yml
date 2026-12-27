@@ -6,8 +6,6 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
-  # Callable, so the deploy workflow runs THIS suite rather than a copy of it.
-  workflow_call:
 
 # A second push to the same branch makes the first run's result irrelevant.
 concurrency:
@@ -24,6 +22,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -45,6 +45,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Set up Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -67,6 +69,93 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: The server-side deploy script parses
-        # A syntax error here would only surface half-way through a deploy.
-        run: bash -n deploy/remote-deploy.sh
+        with:
+          persist-credentials: false
+      - name: Validate deployment configuration
+        env:
+          MODELATLAS_IMAGE: modelatlas:ci
+          MODELATLAS_ENV_FILE: ${{ github.workspace }}/deploy/modelatlas.env.example
+        run: |
+          bash -n deploy/remote-deploy.sh
+          bash -n deploy/ssh-release.sh
+          docker compose --file deploy/compose.yaml config --quiet
+
+  publish:
+    name: Verify and publish image
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [backend, frontend, deploy-scripts]
+    runs-on: ${{ vars.UPCLOUD_ARCH == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and verify the production container
+        shell: bash
+        env:
+          MODELATLAS_IMAGE: modelatlas:ci
+          MODELATLAS_ENV_FILE: ${{ github.workspace }}/deploy/modelatlas.env.example
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$MODELATLAS_IMAGE" .
+          docker network create agentkeireki-edge
+          compose=(docker compose --project-name modelatlas-ci --file deploy/compose.yaml)
+          trap '"${compose[@]}" down --volumes' EXIT
+          "${compose[@]}" up -d --wait --wait-timeout 120 --pull never
+          "${compose[@]}" exec -T app python - <<'PY'
+          import json
+          import os
+          import re
+          from tempfile import TemporaryFile
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          base = "http://127.0.0.1:8000"
+
+          def get(path):
+              with urlopen(f"{base}{path}", timeout=5) as response:
+                  return response.read()
+
+          index = get("/")
+          asset = re.search(rb'<script[^>]+src="(/assets/[^"\s]+)"', index)
+          assert asset and get(asset.group(1).decode())
+          health = json.loads(get("/api/health"))
+          assert health["status"] == "ok" and not health["api_key_set"]
+          assert json.loads(get("/api/presets"))
+          try:
+              get("/api/nonexistent")
+          except HTTPError as exc:
+              assert exc.code == 404
+          else:
+              raise AssertionError("Unknown API route did not return 404")
+          with TemporaryFile(dir=os.environ["MODELATLAS_CACHE_DIR"]) as cache:
+              cache.write(b"cache is writable")
+          PY
+      - name: Publish the tested image to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$repository:$GITHUB_SHA"
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag modelatlas:ci "$tag"
+          docker push "$tag"
+          image=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" |
+            awk -v prefix="$repository@sha256:" 'index($0, prefix) == 1 { print }')
+          [[ "$image" =~ ^"$repository"@sha256:[a-f0-9]{64}$ ]]
+          printf '%s\n' "$image" > "$RUNNER_TEMP/modelatlas-image.txt"
+      - name: Record the verified release digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ github.sha }}
+          path: ${{ runner.temp }}/modelatlas-image.txt
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
