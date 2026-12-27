@@ -142,3 +142,23 @@ export interface ArchitectureSpec {
   warnings: string[];
   cache_hit: boolean;
 }
+
+/**
+ * An OpenAI-compatible endpoint a visitor sends with one request (bring your
+ * own key). The server uses it for that request only and never stores the key.
+ */
+export interface LLMConfig {
+  base_url: string;
+  model: string;
+  api_key: string;
+}
+
+/** Answer of POST /api/llm/verify (the settings panel's "Test connection"). */
+export interface LLMVerifyResult {
+  ok: boolean;
+  model: string;
+  /** Text the model replied with, when the call succeeded. */
+  reply: string;
+  /** Why the call failed, with the key scrubbed. */
+  error: string;
+}

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import socket
+
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import config as settings
+from backend import byok, config as settings
 from backend import main
 from backend.analyzer import analyze
 from backend.errors import ModelNotFoundError
@@ -63,9 +65,11 @@ def test_analyze_input_validation():
 
 def test_analyze_compiles_once_then_serves_the_cache(monkeypatch, tmp_path, tiny_config):
     monkeypatch.setattr(settings, "SPEC_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(settings, "LLM_BASE_URL", "")
+    monkeypatch.setattr(settings, "LLM_MODEL", "")
     calls: list[tuple] = []
 
-    def fake_compile(model_id=None, url=None):
+    def fake_compile(model_id=None, url=None, llm=None):
         calls.append((model_id, url))
         return analyze(tiny_config, model_name=model_id or "paper")
 
@@ -83,7 +87,7 @@ def test_analyze_compiles_once_then_serves_the_cache(monkeypatch, tmp_path, tiny
 
 
 def test_analyze_maps_domain_errors(monkeypatch):
-    def not_found(model_id=None, url=None):
+    def not_found(model_id=None, url=None, llm=None):
         raise ModelNotFoundError("no such repo")
 
     monkeypatch.setattr(main, "compile_spec", not_found)
@@ -97,3 +101,169 @@ def test_clear_cache(monkeypatch, tmp_path):
     (tmp_path / "a.json").write_text("{}")
     assert client.delete("/api/cache").json() == {"removed": 1}
     assert list(tmp_path.glob("*.json")) == []
+
+
+# ---------------------------------------------------------------------------
+# bring your own key
+# ---------------------------------------------------------------------------
+
+
+def _public_dns(monkeypatch) -> None:
+    """Resolve every host to a public address so endpoint checks stay offline."""
+
+    monkeypatch.setattr(
+        byok.socket,
+        "getaddrinfo",
+        lambda host, port, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+    )
+
+
+def test_analyze_with_a_visitor_endpoint_is_scoped_per_model(monkeypatch, tmp_path, tiny_config):
+    _public_dns(monkeypatch)
+    monkeypatch.setattr(settings, "SPEC_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(settings, "LLM_BASE_URL", "")
+    monkeypatch.setattr(settings, "LLM_MODEL", "")
+    seen: list[dict] = []
+
+    def fake_compile(model_id=None, url=None, llm=None):
+        seen.append({"model_id": model_id, "llm": llm.model_dump() if llm else None})
+        spec = analyze(tiny_config, model_name=model_id or "paper")
+        if llm is not None:  # a narrative was written with the visitor's key
+            spec.generator = "llm"
+            spec.generator_model = llm.model
+        return spec
+
+    monkeypatch.setattr(main, "compile_spec", fake_compile)
+    key = {"base_url": "https://llm.example.test/v1", "model": "model-a", "api_key": "visitor-secret-123"}
+    first = client.post("/api/analyze", json={"model_id": "fake/model", "llm": key}).json()
+    assert first["cache_hit"] is False and first["generator_model"] == "model-a"
+    again = client.post("/api/analyze", json={"model_id": "fake/model", "llm": key}).json()
+    assert again["cache_hit"] is True
+    assert len(seen) == 1
+    assert seen[0]["llm"] == key  # the key reaches the compiler, and nothing else
+
+    # another model, or the server's own configuration, is another cache entry
+    client.post("/api/analyze", json={"model_id": "fake/model", "llm": dict(key, model="model-b")})
+    client.post("/api/analyze", json={"model_id": "fake/model"})
+    assert len(seen) == 3
+    assert seen[2]["llm"] is None
+    cached = list(tmp_path.glob("*.json"))
+    assert len(cached) == 3
+    assert "visitor-secret-123" not in "".join(path.read_text() for path in cached)
+
+
+def test_analyze_refuses_a_private_endpoint(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "SPEC_CACHE_DIR", tmp_path)
+    calls: list[str] = []
+    monkeypatch.setattr(main, "compile_spec", lambda model_id=None, url=None, llm=None: calls.append(model_id))
+    response = client.post(
+        "/api/analyze",
+        json={
+            "model_id": "fake/model",
+            "llm": {"base_url": "http://127.0.0.1:11434/v1", "model": "llama3", "api_key": "k"},
+        },
+    )
+    assert response.status_code == 400
+    assert "public internet" in response.json()["detail"]
+    assert calls == []
+
+
+def test_analyze_needs_a_model_for_a_visitor_endpoint():
+    response = client.post(
+        "/api/analyze",
+        json={"model_id": "fake/model", "llm": {"base_url": "https://llm.example.test/v1", "model": "  ", "api_key": "k"}},
+    )
+    assert response.status_code == 400
+    assert "model id" in response.json()["detail"]
+
+
+def test_a_missing_narrative_is_not_cached(monkeypatch, tmp_path, tiny_config):
+    """A wrong key must not stick: the next request has to try again."""
+
+    _public_dns(monkeypatch)
+    monkeypatch.setattr(settings, "SPEC_CACHE_DIR", tmp_path)
+    calls: list[int] = []
+
+    def fake_compile(model_id=None, url=None, llm=None):
+        calls.append(1)
+        return analyze(tiny_config, model_name=model_id or "paper")  # generator: deterministic
+
+    monkeypatch.setattr(main, "compile_spec", fake_compile)
+    body = {"model_id": "fake/model", "llm": {"base_url": "https://llm.example.test/v1", "model": "m", "api_key": "k"}}
+    client.post("/api/analyze", json=body)
+    client.post("/api/analyze", json=body)
+    assert len(calls) == 2
+    assert list(tmp_path.glob("*.json")) == []
+
+
+def test_analyze_never_returns_the_key(monkeypatch, tmp_path):
+    _public_dns(monkeypatch)
+    monkeypatch.setattr(settings, "SPEC_CACHE_DIR", tmp_path)
+    secret = "visitor-secret-123"
+
+    def boom(model_id=None, url=None, llm=None):
+        raise RuntimeError(f"provider said: Incorrect API key provided: {secret}")
+
+    monkeypatch.setattr(main, "compile_spec", boom)
+    response = client.post(
+        "/api/analyze",
+        json={
+            "model_id": "fake/model",
+            "llm": {"base_url": "https://llm.example.test/v1", "model": "m", "api_key": secret},
+        },
+    )
+    assert response.status_code == 500
+    assert secret not in response.text
+    assert "***" in response.json()["detail"]
+
+
+def test_verify_reports_a_working_endpoint(monkeypatch):
+    _public_dns(monkeypatch)
+    seen: dict = {}
+
+    def fake_make_client(llm, **kwargs):
+        seen["llm"] = llm
+        seen["kwargs"] = kwargs
+        return "client"
+
+    def fake_chat(client, messages, **kwargs):
+        seen["chat"] = kwargs
+        return "ok"
+
+    monkeypatch.setattr(main, "make_client", fake_make_client)
+    monkeypatch.setattr(main, "chat", fake_chat)
+    response = client.post(
+        "/api/llm/verify",
+        json={"llm": {"base_url": "https://llm.example.test/v1", "model": "model-a", "api_key": "visitor-secret-123"}},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "model": "model-a", "reply": "ok", "error": ""}
+    assert seen["llm"].api_key == "visitor-secret-123"
+    assert seen["chat"]["model"] == "model-a"
+    assert seen["kwargs"]["max_retries"] == 0
+
+
+def test_verify_reports_a_provider_failure_without_the_key(monkeypatch):
+    _public_dns(monkeypatch)
+    secret = "visitor-secret-123"
+
+    def failing_chat(client, messages, **kwargs):
+        raise RuntimeError(f"Error code: 401 - Incorrect API key provided: {secret}")
+
+    monkeypatch.setattr(main, "make_client", lambda llm, **kwargs: "client")
+    monkeypatch.setattr(main, "chat", failing_chat)
+    body = client.post(
+        "/api/llm/verify",
+        json={"llm": {"base_url": "https://llm.example.test/v1", "model": "m", "api_key": secret}},
+    ).json()
+    assert body["ok"] is False
+    assert secret not in body["error"]
+    assert "401" in body["error"]
+
+
+def test_verify_refuses_a_private_endpoint():
+    response = client.post(
+        "/api/llm/verify",
+        json={"llm": {"base_url": "http://169.254.169.254/v1", "model": "m", "api_key": "k"}},
+    )
+    assert response.status_code == 400

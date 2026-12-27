@@ -8,6 +8,7 @@ import {
   ExternalLink,
   FileText,
   ImageDown,
+  KeyRound,
   Loader2,
   Network,
   Search,
@@ -33,11 +34,13 @@ import {
   isTransformerGroup,
   isUndisclosed,
 } from './lib/format';
+import { loadLLMConfig, type StoredLLMConfig } from './lib/llmConfig';
 import { Badge, StatTile } from './components/ui';
 import { MacroMindmap } from './components/MacroMindmap';
 import { LayerInspector } from './components/LayerInspector';
 import { InfographicPoster } from './components/InfographicPoster';
 import { LayerDetailDrawer } from './components/LayerDetailDrawer';
+import { LlmSettings } from './components/LlmSettings';
 
 type Mode = 'mindmap' | 'inspector' | 'poster';
 
@@ -75,6 +78,8 @@ export function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
+  const [llm, setLlm] = useState<StoredLLMConfig | null>(() => loadLLMConfig());
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const applySpec = useCallback((next: ArchitectureSpec) => {
     setSpec(next);
@@ -136,15 +141,24 @@ export function App() {
       setLoading(true);
       setError(null);
       try {
-        applySpec(await analyze(request));
+        const next = await analyze({ ...request, llm: llm?.config });
+        applySpec(next);
         setActivePreset(null);
+        // A narrative was expected but did not come: say so and show the reason.
+        if ((llm || health?.llm_configured) && next.generator !== 'llm') {
+          setError(
+            (llm ? 'Your LLM endpoint' : 'The LLM endpoint') +
+              ' did not produce the narrative, so the explanations are template text. The reason is in the notes below.',
+          );
+          setNotesOpen(true);
+        }
       } catch (err) {
         setError(message(err));
       } finally {
         setLoading(false);
       }
     },
-    [applySpec, query],
+    [applySpec, health?.llm_configured, llm, query],
   );
 
   const handleSelect = useCallback((next: Selection) => {
@@ -228,6 +242,22 @@ export function App() {
             );
           })}
         </nav>
+
+        <button
+          type="button"
+          onClick={() => setSettingsOpen(true)}
+          aria-label="LLM settings"
+          title={llm ? 'Using your key: ' + llm.config.model : 'Bring your own key'}
+          className={
+            'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ' +
+            (llm
+              ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200 hover:bg-emerald-400/20'
+              : 'border-atlas-line bg-atlas-bg text-zinc-400 hover:border-zinc-600 hover:text-zinc-200')
+          }
+        >
+          <KeyRound className="h-3.5 w-3.5" />
+          <span className="hidden lg:inline">{llm ? 'Your key' : 'API key'}</span>
+        </button>
       </header>
 
       {/* presets + status */}
@@ -249,17 +279,22 @@ export function App() {
             {preset.id}
           </button>
         ))}
-        <div className="ml-auto flex items-center gap-2 text-[11px] text-zinc-500">
+        <div className="ml-auto flex min-w-0 items-center gap-2 text-[11px] text-zinc-500">
           <span
             className={
-              'inline-block h-1.5 w-1.5 rounded-full ' + (health?.llm_configured ? 'bg-emerald-400' : 'bg-zinc-600')
+              'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' +
+              (llm || health?.llm_configured ? 'bg-emerald-400' : 'bg-zinc-600')
             }
           />
-          {health === null
-            ? 'Backend offline - showing bundled presets'
-            : health.llm_configured
-              ? health.model + ' narrative enabled' + (health.api_key_set ? '' : ' (no API key)')
-              : 'No LLM endpoint configured - deterministic mode'}
+          <span className="truncate" title={llm ? llm.config.base_url : undefined}>
+            {llm
+              ? 'Using your key · ' + llm.config.model
+              : health === null
+                ? 'Backend offline - showing bundled presets'
+                : health.llm_configured
+                  ? health.model + ' narrative enabled' + (health.api_key_set ? '' : ' (no API key)')
+                  : 'No LLM endpoint configured - deterministic mode'}
+          </span>
         </div>
       </div>
 
@@ -400,6 +435,10 @@ export function App() {
           />
         ) : null}
       </main>
+
+      {settingsOpen ? (
+        <LlmSettings stored={llm} onClose={() => setSettingsOpen(false)} onChange={setLlm} />
+      ) : null}
     </div>
   );
 }

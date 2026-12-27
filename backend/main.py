@@ -1,4 +1,4 @@
-"""FastAPI application: /api/analyze, /api/presets, /api/health, /api/cache.
+"""FastAPI application: /api/analyze, /api/presets, /api/health, /api/cache, /api/llm/verify.
 
 Run from the project root:
 
@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import re
+import traceback
 from pathlib import Path
 from typing import Any, Optional
 
@@ -18,9 +19,17 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import config as settings
-from .compiler import compile_spec
+from .byok import EndpointError, describe_error, redact, validate_endpoint
+from .compiler import chat, compile_spec, make_client
 from .errors import ModelAtlasError
-from .schemas import AnalyzeRequest, ArchitectureSpec, PresetSummary
+from .schemas import (
+    AnalyzeRequest,
+    ArchitectureSpec,
+    LLMConfig,
+    LLMVerifyRequest,
+    LLMVerifyResult,
+    PresetSummary,
+)
 
 log = logging.getLogger("modelatlas")
 
@@ -29,6 +38,10 @@ CACHE_VERSION = "1"
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][\w.\-]*(?:/[A-Za-z0-9][\w.\-]*)?$")
 PRESET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9\-]*$")
 URL_RE = re.compile(r"^https?://\S+$", re.I)
+
+# "Test connection": one short prompt, no retries, a short timeout.
+VERIFY_TIMEOUT = 30.0
+VERIFY_PROMPT = "Reply with the single word: ok"
 
 app = FastAPI(
     title="ModelAtlas API",
@@ -69,11 +82,22 @@ def _normalize_url(raw: str) -> str:
     return value
 
 
-def _cache_path(model_id: Optional[str], url: Optional[str]) -> Path:
-    key = "|".join([CACHE_VERSION, model_id or "", url or ""])
+def _cache_path(model_id: Optional[str], url: Optional[str], scope: str = "") -> Path:
+    key = "|".join([CACHE_VERSION, model_id or "", url or "", scope])
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
     name = (model_id or "url").replace("/", "__") + "-" + digest
     return settings.SPEC_CACHE_DIR / f"{name}.json"
+
+
+def _llm_scope(llm: LLMConfig) -> str:
+    """Cache scope of an endpoint sent with the request: its URL and model, never its key.
+
+    A narrative written by one model is not served to someone using another,
+    and a visitor never receives a spec compiled with the server's endpoint.
+    """
+
+    endpoint = validate_endpoint(llm.base_url)
+    return hashlib.sha256(f"{endpoint}|{llm.model.strip()}".encode("utf-8")).hexdigest()[:10]
 
 
 def _manifest() -> list[dict[str, str]]:
@@ -142,8 +166,20 @@ def analyze(request: AnalyzeRequest) -> ArchitectureSpec:
         raise HTTPException(
             status_code=400, detail="Provide a Hugging Face model id and/or a paper / blog URL."
         )
+    secret = ""
+    scope = ""
+    if request.llm is not None:
+        # Bring your own key: check the endpoint before anything is fetched or compiled.
+        if not request.llm.model.strip():
+            raise HTTPException(status_code=400, detail="Provide the model id for the LLM endpoint.")
+        try:
+            scope = _llm_scope(request.llm)
+        except EndpointError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        secret = request.llm.api_key.strip()
+
     settings.ensure_dirs()
-    path = _cache_path(model_id, url)
+    path = _cache_path(model_id, url, scope)
     if path.exists() and not request.force_refresh:
         try:
             spec = ArchitectureSpec.model_validate_json(path.read_text(encoding="utf-8"))
@@ -153,15 +189,57 @@ def analyze(request: AnalyzeRequest) -> ArchitectureSpec:
             log.warning("Ignoring unreadable cache entry %s: %s", path, exc)
 
     try:
-        spec = compile_spec(model_id=model_id, url=url)
+        spec = compile_spec(model_id=model_id, url=url, llm=request.llm)
     except ModelAtlasError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        raise HTTPException(status_code=exc.status_code, detail=redact(str(exc), secret)) from exc
     except Exception as exc:
-        log.exception("Analysis failed for model_id=%s url=%s", model_id, url)
-        raise HTTPException(status_code=500, detail=f"Analysis failed: {type(exc).__name__}: {exc}") from exc
+        # A provider error can echo the key, so the traceback is scrubbed before it is logged.
+        log.error(
+            "Analysis failed for model_id=%s url=%s\n%s",
+            model_id,
+            url,
+            redact(traceback.format_exc(), secret),
+        )
+        raise HTTPException(
+            status_code=500, detail=redact(f"Analysis failed: {describe_error(exc)}", secret)
+        ) from exc
 
-    path.write_text(spec.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    # A spec whose narrative was expected but not produced (wrong key, provider
+    # outage) is not cached, so the next request tries again.
+    narrative_expected = request.llm is not None or settings.llm_configured()
+    if not (narrative_expected and spec.generator != "llm"):
+        path.write_text(spec.model_dump_json(indent=2) + "\n", encoding="utf-8")
     return spec
+
+
+@app.post("/api/llm/verify", response_model=LLMVerifyResult)
+def verify_llm(request: LLMVerifyRequest) -> LLMVerifyResult:
+    """Try an endpoint sent with the request (the settings panel's "Test connection").
+
+    A provider failure is a normal answer here: ok is false and the reason is
+    returned with the key scrubbed.  Only a malformed or disallowed endpoint
+    is a bad request.
+    """
+
+    llm = request.llm
+    model = llm.model.strip()
+    secret = llm.api_key.strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="Provide the model id for the LLM endpoint.")
+    try:
+        client = make_client(llm, timeout=min(settings.LLM_TIMEOUT, VERIFY_TIMEOUT), max_retries=0)
+        reply = chat(
+            client,
+            [{"role": "user", "content": VERIFY_PROMPT}],
+            max_tokens=512,
+            model=model,
+            allow_empty=True,
+        )
+    except EndpointError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        return LLMVerifyResult(ok=False, model=model, error=redact(describe_error(exc), secret)[:300])
+    return LLMVerifyResult(ok=True, model=model, reply=reply.strip()[:200])
 
 
 @app.delete("/api/cache")

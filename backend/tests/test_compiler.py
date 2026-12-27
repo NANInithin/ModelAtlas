@@ -10,9 +10,10 @@ import pytest
 
 from backend import compiler, config as settings
 from backend.analyzer import analyze
+from backend.byok import EndpointError
 from backend.errors import ExtractionError
 from backend.ingestor import UrlBundle
-from backend.schemas import ArchitectureSpec, NarrativeSpec, TrainingSpecs
+from backend.schemas import ArchitectureSpec, LLMConfig, NarrativeSpec, TrainingSpecs
 
 FENCE = chr(96) * 3
 
@@ -402,3 +403,83 @@ def test_legacy_generator_value_still_loads(tiny_config):
     spec = moe_spec(tiny_config).model_dump()
     spec["generator"] = "minimax-m4"
     assert ArchitectureSpec.model_validate(spec).generator == "llm"
+
+
+# ---------------------------------------------------------------------------
+# bring your own key
+# ---------------------------------------------------------------------------
+
+
+def _visitor_endpoint(**overrides) -> LLMConfig:
+    return LLMConfig.model_validate(
+        {"base_url": "https://llm.example.test/v1", "model": "visitor-model", "api_key": "visitor-secret-123", **overrides}
+    )
+
+
+def test_a_visitor_endpoint_is_used_when_the_server_has_none(tiny_config, monkeypatch):
+    monkeypatch.setattr(settings, "LLM_BASE_URL", "")
+    monkeypatch.setattr(settings, "LLM_MODEL", "")
+    monkeypatch.setattr(compiler, "validate_endpoint", lambda url: url.rstrip("/"))
+    client = FakeClient([json.dumps(NARRATIVE)])
+    out = compiler.enrich(moe_spec(tiny_config), {"Model card": SOURCE}, client=client, llm=_visitor_endpoint())
+    assert out.generator == "llm"
+    assert out.generator_model == "visitor-model"
+    assert client.completions.calls[0]["model"] == "visitor-model"
+    assert "visitor-secret-123" not in out.model_dump_json()
+
+
+def test_a_visitor_endpoint_beats_the_server_configuration(tiny_config, monkeypatch):
+    monkeypatch.setattr(settings, "LLM_BASE_URL", "https://server.example/v1")
+    monkeypatch.setattr(settings, "LLM_MODEL", "server-model")
+    client = FakeClient([json.dumps(NARRATIVE)])
+    out = compiler.enrich(moe_spec(tiny_config), {"Model card": SOURCE}, client=client, llm=_visitor_endpoint())
+    assert out.generator_model == "visitor-model"
+    assert client.completions.calls[0]["model"] == "visitor-model"
+
+
+def test_a_failed_visitor_call_does_not_leak_the_key(tiny_config, monkeypatch):
+    monkeypatch.setattr(settings, "LLM_BASE_URL", "")
+    monkeypatch.setattr(settings, "LLM_MODEL", "")
+    client = FakeClient([RuntimeError("Error code: 401 - Incorrect API key provided: visitor-secret-123")])
+    out = compiler.enrich(moe_spec(tiny_config), {"Model card": SOURCE}, client=client, llm=_visitor_endpoint())
+    assert out.generator == "deterministic"
+    assert any("narrative unavailable" in w for w in out.warnings)
+    assert "visitor-secret-123" not in out.model_dump_json()
+    assert "***" in "".join(out.warnings)
+
+
+def test_a_visitor_endpoint_reaches_the_paper_path(monkeypatch):
+    page = UrlBundle(url="https://example.com/m4", final_url="https://example.com/m4", kind="html", title="M4", text=PAPER_TEXT)
+    monkeypatch.setattr(compiler, "fetch_url_text", lambda url, **kwargs: page)
+    monkeypatch.setattr(settings, "LLM_BASE_URL", "")
+    monkeypatch.setattr(settings, "LLM_MODEL", "")
+    client = FakeClient([json.dumps(EXTRACTION), json.dumps(NARRATIVE_PAPER)])
+    built: list[LLMConfig] = []
+
+    def fake_make_client(llm=None, **kwargs):
+        built.append(llm)
+        return client
+
+    monkeypatch.setattr(compiler, "make_client", fake_make_client)
+    spec = compiler.compile_paper("https://example.com/m4", llm=_visitor_endpoint())
+    assert spec.generator == "llm" and spec.generator_model == "visitor-model"
+    assert [call["model"] for call in client.completions.calls] == ["visitor-model", "visitor-model"]
+    assert built[0].api_key == "visitor-secret-123"
+
+
+def test_make_client_for_a_visitor_endpoint(monkeypatch):
+    monkeypatch.setattr(compiler, "validate_endpoint", lambda url: url)
+    client = compiler.make_client(_visitor_endpoint(), max_retries=0)
+    assert str(client.base_url).startswith("https://llm.example.test/v1")
+    assert client.api_key == "visitor-secret-123"
+    assert client.max_retries == 0
+    assert client._client.follow_redirects is False  # no redirect into the server's network
+    with pytest.raises(EndpointError):
+        compiler.make_client(_visitor_endpoint(model="  "))
+
+
+def test_chat_can_accept_an_empty_reply(monkeypatch):
+    monkeypatch.setattr(settings, "LLM_JSON_MODE", "off")
+    assert compiler.chat(FakeClient([""]), [{"role": "user", "content": "hi"}], allow_empty=True) == ""
+    with pytest.raises(ExtractionError):
+        compiler.chat(FakeClient([""]), [{"role": "user", "content": "hi"}])
