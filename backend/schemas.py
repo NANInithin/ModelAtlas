@@ -310,10 +310,42 @@ class PaperArchConfig(BaseModel):
     evidence: dict[str, str] = Field(default_factory=dict)
 
 
+class LLMConfig(BaseModel):
+    """An OpenAI-compatible endpoint supplied with one request (bring your own key).
+
+    The key is used for that request only: it never reaches a spec, a cache
+    entry or a log line (see byok.py).
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    base_url: str = ""
+    model: str = ""
+    api_key: str = Field(default="", repr=False)
+
+
 class AnalyzeRequest(BaseModel):
     model_id: Optional[str] = None
     url: Optional[str] = None
     force_refresh: bool = False
+    llm: Optional[LLMConfig] = None
+
+
+class LLMVerifyRequest(BaseModel):
+    """Body of POST /api/llm/verify: the endpoint to try with a one-line prompt."""
+
+    llm: LLMConfig
+
+
+class LLMVerifyResult(BaseModel):
+    """Answer of POST /api/llm/verify."""
+
+    ok: bool
+    model: str = ""
+    #: Text the model replied with, when the call succeeded.
+    reply: str = ""
+    #: Why the call failed, with the key scrubbed.
+    error: str = ""
 
 
 class PresetSummary(BaseModel):

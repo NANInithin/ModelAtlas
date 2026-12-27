@@ -62,6 +62,10 @@ def _timeout() -> float:
 
 LLM_TIMEOUT = _timeout()
 
+# Bring your own key: whether an endpoint sent with a request may point at a
+# private, loopback or link-local address.  Only for self-hosted instances.
+BYOK_ALLOW_PRIVATE = _env("MODELATLAS_BYOK_ALLOW_PRIVATE").lower() in {"1", "true", "yes", "on"}
+
 HF_TOKEN = _env("HF_TOKEN") or None
 
 CORS_ORIGINS = [

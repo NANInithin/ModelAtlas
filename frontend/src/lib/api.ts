@@ -1,4 +1,4 @@
-import type { ArchitectureSpec } from '../types';
+import type { ArchitectureSpec, LLMConfig, LLMVerifyResult } from '../types';
 import bundledIndex from '../presets/index.json';
 import qwen from '../presets/qwen3-30b-a3b.json';
 import deepseek from '../presets/deepseek-v3.json';
@@ -23,6 +23,8 @@ export interface AnalyzeRequest {
   model_id?: string;
   url?: string;
   force_refresh?: boolean;
+  /** The visitor's endpoint; the server uses it for this request only. */
+  llm?: LLMConfig;
 }
 
 /** Presets are bundled so the UI works with the backend offline. */
@@ -87,6 +89,20 @@ export async function analyze(request: AnalyzeRequest): Promise<ArchitectureSpec
       body: JSON.stringify(request),
     }),
   );
+}
+
+/**
+ * "Test connection": try an endpoint with a one-line prompt.
+ *
+ * A provider failure is a normal answer (ok is false with the reason); only
+ * a malformed or disallowed endpoint, or an unreachable backend, throws.
+ */
+export async function verifyLLM(llm: LLMConfig): Promise<LLMVerifyResult> {
+  return getJson<LLMVerifyResult>('/api/llm/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ llm }),
+  });
 }
 
 /** Split free text into a model id and/or a URL. */

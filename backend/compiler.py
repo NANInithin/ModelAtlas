@@ -15,6 +15,10 @@ The provider is any OpenAI-compatible chat completions endpoint, selected by
 LLM_BASE_URL / LLM_MODEL (see config.py).  Without one the Hugging Face path
 still works end to end: explanations come from templates and training specs
 from a keyword search.
+
+A caller may also send an endpoint with a request (bring your own key, see
+byok.py).  It takes precedence over the server configuration and its key is
+used for that request only.
 """
 
 from __future__ import annotations
@@ -28,11 +32,13 @@ from pydantic import ValidationError
 
 from . import config as settings
 from .analyzer import analyze, format_layer_ranges
+from .byok import EndpointError, describe_error, http_client, redact, validate_endpoint
 from .errors import ExtractionError
 from .grounding import check_evidence, extract_training_specs, is_undisclosed, verify_quotes
 from .ingestor import fetch_hf_metadata, fetch_url_text, select_relevant_chunks
 from .schemas import (
     ArchitectureSpec,
+    LLMConfig,
     NarrativeGroup,
     NarrativeSpec,
     PaperArchConfig,
@@ -244,7 +250,48 @@ def parse_paper_config(raw: str) -> Optional[PaperArchConfig]:
 # ---------------------------------------------------------------------------
 
 
-def make_client() -> Any:
+def llm_configured(llm: Optional[LLMConfig] = None) -> bool:
+    """True when an endpoint supplied with the request, or the server's own, can be used."""
+
+    if llm is not None:
+        return bool(llm.base_url.strip() and llm.model.strip())
+    return settings.llm_configured()
+
+
+def llm_model(llm: Optional[LLMConfig] = None) -> str:
+    """Model id of an endpoint supplied with the request, or of the server's."""
+
+    return llm.model.strip() if llm is not None and llm.model.strip() else settings.LLM_MODEL
+
+
+def make_client(
+    llm: Optional[LLMConfig] = None,
+    *,
+    timeout: Optional[float] = None,
+    max_retries: Optional[int] = None,
+) -> Any:
+    """Client for the server's endpoint, or for one supplied with the request."""
+
+    if llm is not None:
+        base_url = validate_endpoint(llm.base_url)
+        if not llm.model.strip():
+            raise EndpointError("Provide the model id for the LLM endpoint.")
+        from openai import OpenAI
+
+        seconds = timeout or settings.LLM_TIMEOUT
+        kwargs: dict[str, Any] = {
+            "base_url": base_url,
+            # Keyless servers ignore the header, but the SDK wants a value.
+            "api_key": llm.api_key.strip() or "not-needed",
+            "timeout": seconds,
+            # Redirects are not followed: a public host must not bounce the
+            # request to an address inside the server's network.
+            "http_client": http_client(seconds),
+        }
+        if max_retries is not None:
+            kwargs["max_retries"] = max_retries
+        return OpenAI(**kwargs)
+
     if not settings.llm_configured():
         raise ExtractionError(
             "The LLM is not configured. Set LLM_BASE_URL and LLM_MODEL in .env (plus LLM_API_KEY for "
@@ -311,17 +358,28 @@ def _rejected_parameter(exc: Exception) -> Optional[str]:
     return None
 
 
-def chat(client: Any, messages: list[dict[str, str]], *, max_tokens: int = 8192) -> str:
+def chat(
+    client: Any,
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int = 8192,
+    model: Optional[str] = None,
+    allow_empty: bool = False,
+) -> str:
     """One chat completion against any OpenAI-compatible endpoint.
 
     Providers differ in which optional parameters they accept, so the call
     starts with the richest request and drops what the server rejects:
     response_format (JSON mode), reasoning_effort, max_completion_tokens
     (replaced by max_tokens) and temperature.
+
+    model overrides the server's model (an endpoint supplied with the
+    request).  allow_empty returns "" instead of failing when the provider
+    answers with no text, which some reasoning models do on short prompts.
     """
 
     params: dict[str, Any] = {
-        "model": settings.LLM_MODEL,
+        "model": model or settings.LLM_MODEL,
         "messages": messages,
         "max_completion_tokens": max_tokens,
         "temperature": 0.2,
@@ -333,6 +391,7 @@ def chat(client: Any, messages: list[dict[str, str]], *, max_tokens: int = 8192)
     use_json = mode != "off"
     dropped: set[str] = set()
     last_error: Optional[Exception] = None
+    empty_reply = False
 
     for _ in range(len(_OPTIONAL_PARAMS) + 2):
         kwargs = dict(params)
@@ -362,11 +421,14 @@ def chat(client: Any, messages: list[dict[str, str]], *, max_tokens: int = 8192)
         text = _response_text(response)
         if text.strip():
             return text
+        empty_reply = True
         last_error = ExtractionError("the model returned an empty reply")
         if use_json and mode == "auto":  # JSON mode can silence some providers
             use_json = False
             continue
         break
+    if allow_empty and empty_reply:
+        return ""
     raise ExtractionError(f"LLM call failed: {last_error}")
 
 
@@ -517,27 +579,32 @@ def enrich(
     *,
     full_text: str = "",
     client: Any = None,
+    llm: Optional[LLMConfig] = None,
 ) -> ArchitectureSpec:
     """Add LLM prose and grounded training specs to a skeleton.
 
-    Falls back to the deterministic skeleton (templates + keyword search)
-    when no LLM endpoint is configured or the call fails.
+    llm is an endpoint supplied with the request (bring your own key); it
+    takes precedence over the server configuration.  Falls back to the
+    deterministic skeleton (templates + keyword search) when no LLM endpoint
+    is configured or the call fails.
     """
 
     # Quotes are verified against the complete source, not the excerpt sent to the model.
     combined = full_text or "\n\n".join(texts.values())
-    if client is None and not settings.llm_configured():
+    model = llm_model(llm)
+    secret = llm.api_key.strip() if llm is not None else ""
+    if client is None and not llm_configured(llm):
         spec.warnings.append(
-            "No LLM endpoint is configured (LLM_BASE_URL / LLM_MODEL): explanations come from templates and "
-            "training specs from a keyword search of the source text."
+            "No LLM endpoint is configured (LLM_BASE_URL / LLM_MODEL, or a key in the settings panel): "
+            "explanations come from templates and training specs from a keyword search of the source text."
         )
         return spec
 
     messages = build_narrative_messages(spec, texts)
     narrative: Optional[NarrativeSpec] = None
     try:
-        llm = client or make_client()
-        raw = chat(llm, messages)
+        llm_client = client or make_client(llm)
+        raw = chat(llm_client, messages, model=model)
         try:
             narrative = parse_narrative(raw)
         except ValueError as exc:
@@ -548,11 +615,11 @@ def enrich(
                     "content": f"That reply could not be parsed ({exc}). Reply with the corrected JSON object only.",
                 },
             ]
-            narrative = parse_narrative(chat(llm, repair))
+            narrative = parse_narrative(chat(llm_client, repair, model=model))
     except Exception as exc:
-        spec.warnings.append(
-            f"LLM narrative unavailable ({type(exc).__name__}: {str(exc)[:160]}); using deterministic templates."
-        )
+        # Provider errors often echo the key: scrub it before the text is stored and shown.
+        detail = redact(describe_error(exc), secret)[:160]
+        spec.warnings.append(f"LLM narrative unavailable ({detail}); using deterministic templates.")
         return spec
 
     if narrative is None:
@@ -566,7 +633,7 @@ def enrich(
             setattr(narrative.training_specs, field, "Not disclosed")
     spec = merge_narrative(spec, narrative)
     spec.generator = "llm"
-    spec.generator_model = settings.LLM_MODEL or None
+    spec.generator_model = model or None
     return spec
 
 
@@ -575,7 +642,9 @@ def enrich(
 # ---------------------------------------------------------------------------
 
 
-def compile_hf(model_id: str, *, client: Any = None, force: bool = False) -> ArchitectureSpec:
+def compile_hf(
+    model_id: str, *, client: Any = None, force: bool = False, llm: Optional[LLMConfig] = None
+) -> ArchitectureSpec:
     """Compile a Hugging Face repository: config.json + index -> spec."""
 
     bundle = fetch_hf_metadata(model_id, force=force)
@@ -589,23 +658,30 @@ def compile_hf(model_id: str, *, client: Any = None, force: bool = False) -> Arc
     spec.warnings.extend(bundle.warnings)
     spec.training_specs = extract_training_specs(bundle.readme)
     texts = {"Model card (README.md)": select_relevant_chunks(bundle.readme, TRAINING_KEYWORDS, 16000)}
-    return enrich(spec, texts, full_text=bundle.readme, client=client)
+    return enrich(spec, texts, full_text=bundle.readme, client=client, llm=llm)
 
 
-def compile_paper(url: str, *, client: Any = None, force: bool = False) -> ArchitectureSpec:
+def compile_paper(
+    url: str, *, client: Any = None, force: bool = False, llm: Optional[LLMConfig] = None
+) -> ArchitectureSpec:
     """Compile a closed-weight model from its paper / blog URL."""
 
-    if client is None and not settings.llm_configured():
+    if client is None and not llm_configured(llm):
         raise ExtractionError(
-            "Extracting architecture hyperparameters from a paper or blog needs an LLM endpoint. Set "
-            "LLM_BASE_URL and LLM_MODEL in .env (plus LLM_API_KEY for hosted providers), or analyse a "
-            "Hugging Face model id instead (config.json needs no LLM)."
+            "Extracting architecture hyperparameters from a paper or blog needs an LLM endpoint. Add your "
+            "own key in the settings panel (base URL, model, key), or set LLM_BASE_URL and LLM_MODEL in "
+            ".env on the server, or analyse a Hugging Face model id instead (config.json needs no LLM)."
         )
     bundle = fetch_url_text(url, force=force)
-    llm = client or make_client()
+    llm_client = client or make_client(llm)
     arch_text = select_relevant_chunks(bundle.text, ARCH_KEYWORDS, 60000)
     paper = parse_paper_config(
-        chat(llm, build_extraction_messages(bundle.title, bundle.final_url, arch_text), max_tokens=4096)
+        chat(
+            llm_client,
+            build_extraction_messages(bundle.title, bundle.final_url, arch_text),
+            max_tokens=4096,
+            model=llm_model(llm),
+        )
     )
     if paper is None:
         raise ExtractionError(
@@ -619,10 +695,12 @@ def compile_paper(url: str, *, client: Any = None, force: bool = False) -> Archi
     spec.warnings = grounding_warnings + spec.warnings
     spec.training_specs = extract_training_specs(bundle.text)
     texts = {"Technical report / blog": select_relevant_chunks(bundle.text, TRAINING_KEYWORDS, 30000)}
-    return enrich(spec, texts, full_text=bundle.text, client=llm)
+    return enrich(spec, texts, full_text=bundle.text, client=llm_client, llm=llm)
 
 
-def compile_hybrid(model_id: str, url: str, *, client: Any = None, force: bool = False) -> ArchitectureSpec:
+def compile_hybrid(
+    model_id: str, url: str, *, client: Any = None, force: bool = False, llm: Optional[LLMConfig] = None
+) -> ArchitectureSpec:
     """Hugging Face math + a paper / blog for training specs and narrative."""
 
     bundle = fetch_hf_metadata(model_id, force=force)
@@ -642,7 +720,7 @@ def compile_hybrid(model_id: str, url: str, *, client: Any = None, force: bool =
         "Model card (README.md)": select_relevant_chunks(bundle.readme, TRAINING_KEYWORDS, 12000),
         "Technical report / blog": select_relevant_chunks(page.text, TRAINING_KEYWORDS, 24000),
     }
-    return enrich(spec, texts, full_text=page.text + "\n\n" + bundle.readme, client=client)
+    return enrich(spec, texts, full_text=page.text + "\n\n" + bundle.readme, client=client, llm=llm)
 
 
 def compile_spec(
@@ -651,11 +729,12 @@ def compile_spec(
     *,
     client: Any = None,
     force: bool = False,
+    llm: Optional[LLMConfig] = None,
 ) -> ArchitectureSpec:
     if model_id and url:
-        return compile_hybrid(model_id, url, client=client, force=force)
+        return compile_hybrid(model_id, url, client=client, force=force, llm=llm)
     if model_id:
-        return compile_hf(model_id, client=client, force=force)
+        return compile_hf(model_id, client=client, force=force, llm=llm)
     if url:
-        return compile_paper(url, client=client, force=force)
+        return compile_paper(url, client=client, force=force, llm=llm)
     raise ValueError("Provide a Hugging Face model id and/or a paper / blog URL.")

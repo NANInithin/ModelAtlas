@@ -40,7 +40,18 @@ To run them separately:
 
 - **Hugging Face models**: fully analysed. Parameter counts, layer groups, tensor shapes and KV cache are computed in Python; the summary and explanations fall back to deterministic templates.
 - **Presets**: three pre-cached models are bundled with the frontend, so the UI is usable even with the backend offline.
-- **Paper / blog URLs**: need an LLM endpoint (`LLM_BASE_URL` + `LLM_MODEL`). Hyperparameters are extracted by the model and every extracted value must be backed by a verbatim quote from the fetched text; without an endpoint the request returns HTTP 503.
+- **Paper / blog URLs**: need an LLM endpoint: the visitor's own key (see the next section) or `LLM_BASE_URL` + `LLM_MODEL` on the server. Hyperparameters are extracted by the model and every extracted value must be backed by a verbatim quote from the fetched text; without an endpoint the request returns HTTP 503.
+
+## Bring your own key
+
+The public site runs without a server-side LLM key. A visitor opens the settings panel (the key button in the top bar) and enters any OpenAI-compatible endpoint: base URL, model id and API key. The provider list only prefills the base URL; "Custom" takes any other endpoint.
+
+- **Storage is the visitor's choice.** "Until I close this tab" keeps the key in `sessionStorage`, "On this device until I clear it" keeps it in `localStorage`. Nothing is saved until one of the two is chosen, and "Forget key" removes it again.
+- **Test connection** sends one short prompt to the endpoint and shows the reply or the provider's error.
+- **Use.** Every analysis request then carries the endpoint as `llm: { base_url, model, api_key }` in its JSON body. The server uses it for that request only and never stores or logs it; provider error text is scrubbed of keys before it is returned.
+- **Endpoint rules.** The base URL must be a public `http(s)` address. Private, loopback, link-local, metadata and shared-address-space addresses are refused with HTTP 400, redirects are not followed, and the endpoint is checked again on every request. `MODELATLAS_BYOK_ALLOW_PRIVATE=1` lifts the address rule for a self-hosted instance that should reach a model server on its own network.
+- **Caching.** A spec compiled with a visitor endpoint is cached under a scope derived from the endpoint URL and model, never from the key: a narrative written by one model is not served to someone using another, and a visitor never receives a spec compiled with the server's endpoint. Everyone who uses the same endpoint URL and model shares that cached spec; it holds no key material.
+- **Fallback.** A request without `llm` uses the server's own `LLM_BASE_URL` / `LLM_MODEL` / `LLM_API_KEY`, exactly as before.
 
 ## How the numbers are produced
 
@@ -52,7 +63,7 @@ To run them separately:
 | KV cache per token | `2 x layers x kv_heads x head_dim x bytes`; for MLA, `layers x (kv_lora_rank + qk_rope_head_dim) x bytes` |
 | Layer groups | consecutive layers are merged while their block type, attention and FFN configuration are identical; dense / MoE / sparse-attention / vision / embedding / LM head stay separate |
 
-The LLM (any OpenAI-compatible chat completions endpoint, selected with `LLM_BASE_URL` and `LLM_MODEL`) receives those verified numbers and may only return prose: the summary, per-group explanations, tensor-flow notes and training specs. Its output has no numeric fields, and `merge_narrative` copies the prose onto the deterministic skeleton without touching numbers or group names.
+The LLM (any OpenAI-compatible chat completions endpoint, selected with `LLM_BASE_URL` and `LLM_MODEL` or sent with the request by the visitor) receives those verified numbers and may only return prose: the summary, per-group explanations, tensor-flow notes and training specs. Its output has no numeric fields, and `merge_narrative` copies the prose onto the deterministic skeleton without touching numbers or group names.
 
 Training specs (optimizer, precision, schedule, post-training, notes) are accepted only when the value embeds a verbatim quote from the full source text; otherwise the field is reset to `Not disclosed` and a warning is recorded.
 
@@ -63,7 +74,8 @@ Training specs (optimizer, precision, schedule, post-training, notes) are accept
 | GET | `/api/health` | status, whether an LLM endpoint is configured and which, preset count |
 | GET | `/api/presets` | preset summaries |
 | GET | `/api/presets/{id}` | a full pre-cached `ArchitectureSpec` |
-| POST | `/api/analyze` | `{ "model_id": "Qwen/Qwen3-30B-A3B" }`, `{ "url": "https://arxiv.org/abs/..." }` or both; `force_refresh` bypasses the cache |
+| POST | `/api/analyze` | `{ "model_id": "Qwen/Qwen3-30B-A3B" }`, `{ "url": "https://arxiv.org/abs/..." }` or both; optional `llm: { base_url, model, api_key }` (bring your own key); `force_refresh` bypasses the cache |
+| POST | `/api/llm/verify` | `{ "llm": { base_url, model, api_key } }`: one short test prompt, answered with `{ ok, model, reply, error }`; 400 only for a malformed or disallowed endpoint |
 | DELETE | `/api/cache` | drop compiled specs |
 
 ## Environment variables
@@ -79,6 +91,7 @@ Training specs (optimizer, precision, schedule, post-training, notes) are accept
 | `HF_TOKEN` | empty | Optional Hugging Face token (rate limits, gated repos) |
 | `MODELATLAS_CACHE_DIR` | `./cache` | local cache root |
 | `MODELATLAS_CORS_ORIGINS` | localhost 5173 / 4173 | comma-separated allowed origins |
+| `MODELATLAS_BYOK_ALLOW_PRIVATE` | empty | `1` lets a visitor-supplied LLM endpoint point at a private, loopback or link-local address; only for a self-hosted instance |
 
 There is no built-in provider: with `LLM_BASE_URL` and `LLM_MODEL` empty the app runs in deterministic mode. MiniMax is one of the compatible providers:
 
@@ -96,9 +109,9 @@ The older `MINIMAX_*` variables are still read as deprecated per-variable fallba
 
 - `hf/` - the lightweight Hugging Face files that were fetched
 - `urls/` - extracted text of fetched pages / PDFs, keyed by URL hash
-- `specs/` - compiled `ArchitectureSpec` JSON, keyed by `sha256(CACHE_VERSION | model_id | url)`
+- `specs/` - compiled `ArchitectureSpec` JSON, keyed by `sha256(CACHE_VERSION | model_id | url | scope)`, where `scope` is empty for the server's endpoint and derived from the URL and model of a visitor-supplied one (never from its key)
 
-A repeated analyze request is served from `specs/` in well under a second and is flagged with `cache_hit: true`.
+A repeated analyze request is served from `specs/` in well under a second and is flagged with `cache_hit: true`. A spec whose narrative was expected but could not be produced (wrong key, provider outage) is not cached, so the next request tries again.
 
 ## Zero weight downloads
 
@@ -131,10 +144,11 @@ This rewrites `backend/presets/` and copies the result into `frontend/src/preset
 
 ```text
 backend/
-  main.py              FastAPI app: /api/analyze, /api/presets, /api/health, /api/cache
+  main.py              FastAPI app: /api/analyze, /api/presets, /api/health, /api/cache, /api/llm/verify
   ingestor.py          zero-weight-download Hugging Face fetcher + URL / PDF text extraction
   analyzer.py          deterministic parameter, shape and KV-cache maths
   compiler.py          OpenAI-compatible LLM call, JSON repair, narrative merge
+  byok.py              bring-your-own-key endpoint rules, key redaction
   grounding.py         quote verification for training specs and paper evidence
   schemas.py           pydantic models (ArchitectureSpec and friends)
   presets/             pre-cached demo specs (+ sources/ for the paper preset)
@@ -143,8 +157,8 @@ backend/
 frontend/
   src/App.tsx          search bar, preset chips, mode switcher, model header
   src/types.ts         TypeScript mirror of ArchitectureSpec
-  src/lib/             api client, formatting, theme, activation curves, poster SVG builder
-  src/components/      MacroMindmap, LayerInspector, InfographicPoster, LayerDetailDrawer
+  src/lib/             api client, BYOK settings storage and provider list, formatting, theme, activation curves, poster SVG builder
+  src/components/      MacroMindmap, LayerInspector, InfographicPoster, LayerDetailDrawer, LlmSettings
   src/presets/         bundled preset JSON (works with the backend offline)
 scripts/dev.sh         start backend + frontend
 cache/                 local caches
@@ -152,6 +166,6 @@ cache/                 local caches
 
 ## Known limits
 
-- The paper / blog path needs an LLM endpoint (`LLM_BASE_URL` + `LLM_MODEL`); it is not available in deterministic mode.
+- The paper / blog path needs an LLM endpoint (the visitor's key or `LLM_BASE_URL` + `LLM_MODEL` on the server); it is not available in deterministic mode.
 - Providers disagree on optional request parameters. The compiler starts with the richest request and drops whatever the server rejects (`response_format`, `reasoning_effort`, `max_completion_tokens` swapped for `max_tokens`, `temperature`), and it reads the reply from `content`, content parts or `reasoning_content`.
 - Poster text metrics are measured in the browser, so line breaks can shift slightly between operating systems.
