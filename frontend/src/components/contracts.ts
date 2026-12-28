@@ -1,4 +1,5 @@
 import type { ArchitectureSpec } from '../types';
+import type { PresetEntry } from '../lib/api';
 
 /** What the user is currently looking at: a group and, optionally, one layer of it. */
 export interface Selection {
@@ -40,4 +41,18 @@ export interface LayerDetailDrawerProps {
 /** Mode 3 - dark-mode infographic poster with PNG / SVG export. */
 export interface InfographicPosterProps {
   spec: ArchitectureSpec;
+}
+
+/** Mode 4 - the architecture in 3D: tower, block interior, dot product. */
+export interface SceneViewProps {
+  spec: ArchitectureSpec;
+  selection: Selection | null;
+  /** The user picked another group / layer inside the 3D view. */
+  onChangeSelection: (selection: Selection) => void;
+  /** Open the detail drawer for the current selection. */
+  onOpenDetails: (selection: Selection) => void;
+  /** "Forward pass" requested: App switches to Mode 2 for this selection. */
+  onInspect: (selection: Selection) => void;
+  presets: PresetEntry[];
+  activePreset: string | null;
 }

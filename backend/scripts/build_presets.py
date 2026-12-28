@@ -9,6 +9,9 @@ deterministic analyzer (no weights are downloaded).  The MiniMax-M4 preset
 is compiled from the hyperparameters quoted in its technical report
 (presets/sources/*.paper.json); every quoted number is checked against the
 fetched report text before anything is compiled.
+
+Every preset also gets a toy-scale forward pass (<id>.toy.json, see
+backend/toy.py) that the 3D view animates.
 """
 
 from __future__ import annotations
@@ -17,10 +20,11 @@ import json
 import shutil
 
 from .. import config as settings
-from ..analyzer import analyze
+from ..analyzer import Arch, analyze
 from ..grounding import check_evidence, extract_training_specs, verify_quotes
 from ..ingestor import fetch_hf_metadata, fetch_url_text
 from ..schemas import ArchitectureSpec, PaperArchConfig, SourceInfo
+from ..toy import build_bundle
 
 HF_PRESETS: dict[str, dict[str, str]] = {
     "qwen3-30b-a3b": {
@@ -40,7 +44,7 @@ PAPER_PRESETS: dict[str, dict[str, str]] = {
 }
 
 
-def build_hf(model_id: str) -> ArchitectureSpec:
+def build_hf(model_id: str) -> tuple[ArchitectureSpec, Arch]:
     bundle = fetch_hf_metadata(model_id)
     source = SourceInfo(
         model_id=model_id,
@@ -52,10 +56,10 @@ def build_hf(model_id: str) -> ArchitectureSpec:
     spec.training_specs = extract_training_specs(bundle.readme)
     spec.warnings.extend(bundle.warnings)
     spec.generator = "preset"
-    return spec
+    return spec, Arch.from_config(bundle.config, bundle.index)
 
 
-def build_paper(source_file: str) -> ArchitectureSpec:
+def build_paper(source_file: str) -> tuple[ArchitectureSpec, Arch]:
     raw = json.loads((settings.PRESETS_DIR / "sources" / source_file).read_text(encoding="utf-8"))
     training = raw.pop("training_specs", {})
     paper = PaperArchConfig.model_validate(raw)
@@ -68,7 +72,24 @@ def build_paper(source_file: str) -> ArchitectureSpec:
         spec.warnings.extend(verify_quotes(field, value, bundle.text))
         setattr(spec.training_specs, field, value)
     spec.generator = "preset"
-    return spec
+    return spec, Arch.from_paper(paper)
+
+
+def write_preset(preset_id: str, spec: ArchitectureSpec, arch: Arch, description: str) -> dict[str, str]:
+    """Write the spec and its toy forward pass; return the manifest entry."""
+
+    (settings.PRESETS_DIR / f"{preset_id}.json").write_text(
+        spec.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    toy = build_bundle(arch, spec.model_name)
+    (settings.PRESETS_DIR / f"{preset_id}.toy.json").write_text(toy.model_dump_json() + "\n", encoding="utf-8")
+    print(f"   toy: {len(toy.traces)} block trace(s), {sum(len(t.values) for tr in toy.traces for t in tr.tensors + tr.matrices):,} values")
+    return {
+        "id": preset_id,
+        "file": f"{preset_id}.json",
+        "toy": f"{preset_id}.toy.json",
+        "description": description,
+    }
 
 
 def main() -> None:
@@ -76,18 +97,12 @@ def main() -> None:
     settings.PRESETS_DIR.mkdir(parents=True, exist_ok=True)
     manifest: list[dict[str, str]] = []
     for preset_id, cfg in HF_PRESETS.items():
-        spec = build_hf(cfg["model_id"])
-        (settings.PRESETS_DIR / f"{preset_id}.json").write_text(
-            spec.model_dump_json(indent=2) + "\n", encoding="utf-8"
-        )
-        manifest.append({"id": preset_id, "file": f"{preset_id}.json", "description": cfg["description"]})
+        spec, arch = build_hf(cfg["model_id"])
+        manifest.append(write_preset(preset_id, spec, arch, cfg["description"]))
         print(f"{preset_id}: {spec.metrics.total_params:,} total / {spec.metrics.active_params:,} active")
     for preset_id, cfg in PAPER_PRESETS.items():
-        spec = build_paper(cfg["source"])
-        (settings.PRESETS_DIR / f"{preset_id}.json").write_text(
-            spec.model_dump_json(indent=2) + "\n", encoding="utf-8"
-        )
-        manifest.append({"id": preset_id, "file": f"{preset_id}.json", "description": cfg["description"]})
+        spec, arch = build_paper(cfg["source"])
+        manifest.append(write_preset(preset_id, spec, arch, cfg["description"]))
         print(f"{preset_id}: {spec.metrics.total_params:,} total / {spec.metrics.active_params:,} active")
         for warning in spec.warnings:
             print(f"   note: {warning}")
@@ -97,7 +112,8 @@ def main() -> None:
     if frontend_presets.parent.is_dir():
         frontend_presets.mkdir(parents=True, exist_ok=True)
         for entry in manifest:
-            shutil.copyfile(settings.PRESETS_DIR / entry["file"], frontend_presets / entry["file"])
+            for key in ("file", "toy"):
+                shutil.copyfile(settings.PRESETS_DIR / entry[key], frontend_presets / entry[key])
         shutil.copyfile(settings.PRESETS_DIR / "index.json", frontend_presets / "index.json")
         print(f"copied {len(manifest)} presets to {frontend_presets}")
 

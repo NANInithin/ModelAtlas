@@ -95,6 +95,32 @@ class Equation(BaseModel):
     formula: str
 
 
+class WeightMatrix(BaseModel):
+    """One stored weight tensor, or a stack of identical ones (e.g. experts).
+
+    rows x cols is the shape of one copy, "count" how many copies the
+    checkpoint stores (n_experts for a routed expert matrix) and
+    "active_count" how many of them a single token reads.  Every number is
+    computed by analyzer.py; the 3D view sizes its weight slabs from them.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    key: str
+    label: str
+    role: Literal["attention", "ffn", "router", "norm", "embedding", "head", "vision"]
+    rows: int
+    cols: int
+    params: int
+    count: int = 1
+    active_count: int = 1
+    dtype: str = "bfloat16"
+    bytes: int = 0
+    active_bytes: int = 0
+    stored: bool = True
+    note: str = ""
+
+
 class LayerGroup(BaseModel):
     """A run of layers that share one architecture signature.
 
@@ -115,6 +141,8 @@ class LayerGroup(BaseModel):
     norm: NormSpec
     tensor_flow: list[TensorFlowStage] = Field(default_factory=list)
     equations: list[Equation] = Field(default_factory=list)
+    #: Every weight matrix of one block, with exact shapes (analyzer.py).
+    weights: list[WeightMatrix] = Field(default_factory=list)
     param_count: int = 0
     active_param_count: int = 0
     repeat: int = 1
@@ -346,6 +374,98 @@ class LLMVerifyResult(BaseModel):
     reply: str = ""
     #: Why the call failed, with the key scrubbed.
     error: str = ""
+
+
+class ToyDims(BaseModel):
+    """Architecture dimensions, either of the real model or of its toy twin."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    hidden_size: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    intermediate_size: int
+    expert_intermediate_size: int = 0
+    shared_intermediate_size: int = 0
+    num_experts: int = 0
+    active_experts: int = 0
+    shared_experts: int = 0
+    q_lora_rank: int = 0
+    kv_lora_rank: int = 0
+    qk_nope_head_dim: int = 0
+    qk_rope_head_dim: int = 0
+    v_head_dim: int = 0
+
+
+class ToyHead(BaseModel):
+    """One attention head of the toy block and what its weights were built to do."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    index: int
+    label: str
+    planted: bool = False
+
+
+class ToyTensor(BaseModel):
+    """An activation tensor of the toy forward pass (row-major, rounded)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    key: str
+    label: str
+    shape: list[int]
+    values: list[float]
+
+
+class ToyMatrix(BaseModel):
+    """A toy weight matrix, or a stack of them ([count, rows, cols])."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    key: str
+    label: str
+    shape: list[int]
+    values: list[float]
+
+
+class ToyTrace(BaseModel):
+    """Forward pass of one transformer block at toy scale (see backend/toy.py)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    group_id: str
+    attention_kind: str
+    ffn_type: FFNType
+    norm_type: str
+    activation: str
+    rope: bool
+    tokens: int
+    real: ToyDims
+    toy: ToyDims
+    scale_note: str
+    planted_note: str = ""
+    heads: list[ToyHead] = Field(default_factory=list)
+    tensors: list[ToyTensor] = Field(default_factory=list)
+    matrices: list[ToyMatrix] = Field(default_factory=list)
+    topk: list[list[int]] = Field(default_factory=list)
+    topk_weights: list[list[float]] = Field(default_factory=list)
+
+
+class ToyBundle(BaseModel):
+    """One toy trace per transformer group of a model."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    version: str
+    model_name: str
+    seed: int
+    traces: list[ToyTrace] = Field(default_factory=list)
+
+
+class ToyRequest(BaseModel):
+    model_id: Optional[str] = None
 
 
 class PresetSummary(BaseModel):

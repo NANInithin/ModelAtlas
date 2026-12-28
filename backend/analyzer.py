@@ -38,6 +38,7 @@ from .schemas import (
     TensorFlowStage,
     TrainingSpecs,
     VisionInfo,
+    WeightMatrix,
 )
 
 DTYPE_BYTES: dict[str, float] = {
@@ -475,6 +476,184 @@ def ffn_param_breakdown(a: Arch, is_moe: bool) -> dict[str, int]:
     }
 
 
+def _wm(
+    key: str,
+    label: str,
+    role: str,
+    rows: int,
+    cols: int,
+    a: Arch,
+    *,
+    count: int = 1,
+    active: Optional[int] = None,
+    stored: bool = True,
+    note: str = "",
+) -> WeightMatrix:
+    """One weight entry: the shape of a single copy, scaled by its copy count.
+
+    "count" is how many copies the architecture defines (n_experts for a
+    routed expert matrix); "active" is how many of them one token reads.
+    stored=False marks a matrix that shares its storage with another one
+    (a tied LM head), so it contributes no bytes of its own.
+    """
+
+    params = rows * cols
+    copies = count if stored else 0
+    read = min(count, active if active is not None else count) if stored else 0
+    return WeightMatrix(
+        key=key,
+        label=label,
+        role=role,  # type: ignore[arg-type]
+        rows=rows,
+        cols=cols,
+        params=params,
+        count=count,
+        active_count=read,
+        dtype=a.dtype,
+        bytes=int(round(copies * params * a.dtype_bytes)),
+        active_bytes=int(round(read * params * a.dtype_bytes)),
+        stored=stored,
+        note=note,
+    )
+
+
+def attention_weights(a: Arch) -> list[WeightMatrix]:
+    """Weight matrices of one attention sub-layer (every layer has the same set)."""
+
+    D, H, Hkv, dh = a.D, a.H, a.Hkv, a.dh
+    out: list[WeightMatrix] = []
+    if a.mla:
+        qk = a.qk_nope + a.qk_rope
+        if a.q_lora_rank:
+            out.append(_wm("q_down", "W_qa", "attention", D, a.q_lora_rank, a, note=f"queries compressed to rank {a.q_lora_rank}"))
+            out.append(_wm("q_down_norm", "q_a_norm", "norm", a.q_lora_rank, 1, a))
+            out.append(_wm("q_up", "W_qb", "attention", a.q_lora_rank, H * qk, a, note=f"{H} heads x {qk} dims"))
+        else:
+            out.append(_wm("q_up", "W_q", "attention", D, H * qk, a, note=f"{H} heads x {qk} dims"))
+        out.append(_wm("kv_down", "W_kva", "attention", D, a.kv_lora_rank + a.qk_rope, a, note="latent KV vector: this is what is cached per token"))
+        out.append(_wm("kv_down_norm", "kv_a_norm", "norm", a.kv_lora_rank, 1, a))
+        out.append(_wm("kv_up", "W_kvb", "attention", a.kv_lora_rank, H * (a.qk_nope + a.v_head_dim), a, note="expanded per head; not cached"))
+        out.append(_wm("o_proj", "W_o", "attention", H * a.v_head_dim, D, a, note="heads mixed back into the residual stream"))
+        return out
+    out.append(_wm("q_proj", "W_q", "attention", D, H * dh, a, note=f"{H} query heads x {dh}"))
+    out.append(_wm("k_proj", "W_k", "attention", D, Hkv * dh, a, note=f"{Hkv} KV heads x {dh}, cached per token"))
+    out.append(_wm("v_proj", "W_v", "attention", D, Hkv * dh, a, note="cached per token"))
+    if a.qk_norm:
+        out.append(_wm("q_norm", "q_norm", "norm", dh, 1, a, note="per head, before RoPE"))
+        out.append(_wm("k_norm", "k_norm", "norm", dh, 1, a, note="per head, before RoPE"))
+    out.append(_wm("o_proj", "W_o", "attention", H * dh, D, a, note="heads mixed back into the residual stream"))
+    if a.attn_bias:
+        out.append(_wm("q_bias", "b_q", "attention", H * dh, 1, a))
+        out.append(_wm("k_bias", "b_k", "attention", Hkv * dh, 1, a))
+        out.append(_wm("v_bias", "b_v", "attention", Hkv * dh, 1, a))
+        out.append(_wm("o_bias", "b_o", "attention", D, 1, a))
+    return out
+
+
+def ffn_weights(a: Arch, is_moe: bool) -> list[WeightMatrix]:
+    """Weight matrices of one feed-forward sub-layer (dense MLP or MoE)."""
+
+    D = a.D
+    gated = 2 if a.gated else 1
+    out: list[WeightMatrix] = []
+    if not is_moe or a.n_experts <= 0:
+        if a.gated:
+            out.append(_wm("gate_proj", "W_gate", "ffn", D, a.I, a))
+            out.append(_wm("up_proj", "W_up", "ffn", D, a.I, a))
+        else:
+            out.append(_wm("up_proj", "W_up", "ffn", D, a.I, a, note="single up projection (not gated)"))
+        out.append(_wm("down_proj", "W_down", "ffn", a.I, D, a))
+        if a.mlp_bias:
+            out.append(_wm("ffn_bias_up", "b_up", "ffn", gated * a.I, 1, a))
+            out.append(_wm("ffn_bias_down", "b_down", "ffn", D, 1, a))
+        return out
+    k = min(a.k_active, a.n_experts)
+    out.append(_wm("router", "W_router", "router", D, a.n_experts, a, note=f"softmax over {a.n_experts} experts, keep top-{k}"))
+    out.append(_wm("expert_gate_proj", "W_gate (per expert)", "ffn", D, a.I_moe, a, count=a.n_experts, active=k))
+    out.append(_wm("expert_up_proj", "W_up (per expert)", "ffn", D, a.I_moe, a, count=a.n_experts, active=k))
+    out.append(_wm("expert_down_proj", "W_down (per expert)", "ffn", a.I_moe, D, a, count=a.n_experts, active=k))
+    if a.n_shared:
+        out.append(_wm("shared_gate_proj", "W_gate (shared)", "ffn", D, a.I_shared, a, count=a.n_shared))
+        out.append(_wm("shared_up_proj", "W_up (shared)", "ffn", D, a.I_shared, a, count=a.n_shared))
+        out.append(_wm("shared_down_proj", "W_down (shared)", "ffn", a.I_shared, D, a, count=a.n_shared))
+    if a.mlp_bias:
+        out.append(_wm("expert_bias", "b (per expert)", "ffn", gated * a.I_moe + D, 1, a, count=a.n_experts, active=k))
+        if a.n_shared:
+            out.append(_wm("shared_bias", "b (shared)", "ffn", gated * a.I_shared + D, 1, a, count=a.n_shared))
+    return out
+
+
+def block_weights(a: Arch, is_moe: bool) -> list[WeightMatrix]:
+    """Every weight matrix of one transformer block, in forward-pass order."""
+
+    return [
+        _wm("attn_norm", "γ_attn", "norm", a.D, 1, a, note=f"{a.norm_type} scale, applied before attention"),
+        *attention_weights(a),
+        _wm("ffn_norm", "γ_ffn", "norm", a.D, 1, a, note=f"{a.norm_type} scale, applied before the FFN"),
+        *ffn_weights(a, is_moe),
+    ]
+
+
+def embedding_weights(a: Arch) -> list[WeightMatrix]:
+    if not a.V:
+        return []
+    return [_wm("embed", "W_embed", "embedding", a.V, a.D, a, note="one row per vocabulary token")]
+
+
+def head_weights(a: Arch) -> list[WeightMatrix]:
+    out = [_wm("final_norm", "γ_final", "norm", a.D, 1, a, note=f"{a.norm_type} scale, applied before the LM head")]
+    if a.V:
+        out.append(
+            _wm(
+                "lm_head",
+                "W_lm_head",
+                "head",
+                a.D,
+                a.V,
+                a,
+                stored=not a.tie,
+                note="weights tied to the embedding" if a.tie else "logits over the vocabulary",
+            )
+        )
+    return out
+
+
+def vision_weights(a: Arch) -> list[WeightMatrix]:
+    """Generic ViT shapes of the vision encoder (one block, repeated per layer)."""
+
+    if a.vision_paper is not None:
+        v = a.vision_paper
+        Dv, Lv, Iv = v.hidden_size or 0, v.num_layers or 0, v.intermediate_size or 0
+        patch = image = 0
+    elif a.vision:
+        vc = a.vision
+        Dv = _int(_first(vc, "hidden_size"))
+        Lv = _int(_first(vc, "num_hidden_layers"))
+        Iv = _int(_first(vc, "intermediate_size"), 4 * Dv)
+        patch = _int(_first(vc, "patch_size"), 14)
+        image = _int(_first(vc, "image_size"))
+    else:
+        return []
+    if Dv <= 0 or Lv <= 0:
+        return []
+    Iv = Iv or 4 * Dv
+    note = "generic ViT block shapes; the projector is not included"
+    out = [
+        _wm("vision_q_proj", "W_q (vision)", "vision", Dv, Dv, a, count=Lv, note=note),
+        _wm("vision_k_proj", "W_k (vision)", "vision", Dv, Dv, a, count=Lv, note=note),
+        _wm("vision_v_proj", "W_v (vision)", "vision", Dv, Dv, a, count=Lv, note=note),
+        _wm("vision_o_proj", "W_o (vision)", "vision", Dv, Dv, a, count=Lv, note=note),
+        _wm("vision_fc1", "W_1 (vision)", "vision", Dv, Iv, a, count=Lv, note=note),
+        _wm("vision_fc2", "W_2 (vision)", "vision", Iv, Dv, a, count=Lv, note=note),
+        _wm("vision_norm", "γ (vision)", "norm", Dv, 1, a, count=2 * Lv, note=note),
+    ]
+    if patch:
+        out.append(_wm("patch_embed", "W_patch", "vision", patch * patch * 3, Dv, a, note="one row per pixel of a patch"))
+    if patch and image:
+        out.append(_wm("patch_pos", "W_pos", "vision", (image // patch) ** 2, Dv, a, note="position embeddings"))
+    return out
+
+
 def kv_cache_bytes_per_token(a: Arch) -> tuple[int, str]:
     """Bytes of K+V state one token adds across all layers, and the formula."""
 
@@ -864,6 +1043,7 @@ def vision_group(a: Arch) -> Optional[LayerGroup]:
             norm=NormSpec(type=v.norm_type or "LayerNorm", placement=v.norm_placement),
             tensor_flow=stages,
             equations=[Equation(label="Vision", formula="v = Projector(ViT(patches))    h_0 = [text_emb ; v]")],
+            weights=vision_weights(a),
             param_count=v.params or 0,
             active_param_count=v.params or 0,
             repeat=n or 1,
@@ -905,11 +1085,35 @@ def vision_group(a: Arch) -> Optional[LayerGroup]:
             _stage("projector", "Projector", f"[B, N, {Dv}]", f"[B, N, {a.D}]", "visual tokens mapped into the text residual stream"),
         ],
         equations=[Equation(label="Vision", formula="v = Projector(ViT(patches))    h_0 = [text_emb ; v]")],
+        weights=vision_weights(a),
         param_count=params,
         active_param_count=params,
         repeat=Lv or 1,
         dtype=a.dtype,
     )
+
+
+def stack_signatures(a: Arch) -> list[tuple[str, tuple[str, str, str], bool, list[int]]]:
+    """Transformer groups in stack order.
+
+    Returns (group id, name signature, is_moe, layer indices) for every run
+    of layers that share one attention kind, FFN kind and override.
+    """
+
+    order: list[tuple[str, str, str]] = []
+    buckets: dict[tuple[str, str, str], list[int]] = {}
+    for i in range(a.L):
+        sig = (a.kinds[i], "moe" if i in a.moe_set else "dense", a.override_key(i))
+        if sig not in buckets:
+            buckets[sig] = []
+            order.append(sig)
+        buckets[sig].append(i)
+    out: list[tuple[str, tuple[str, str, str], bool, list[int]]] = []
+    for sig in order:
+        idx = buckets[sig]
+        gid = f"layers_{idx[0]}_{idx[-1]}" if idx[-1] != idx[0] else f"layer_{idx[0]}"
+        out.append((gid, sig, sig[1] == "moe" and a.n_experts > 0, idx))
+    return out
 
 
 def build_layer_groups(a: Arch) -> list[LayerGroup]:
@@ -940,6 +1144,7 @@ def build_layer_groups(a: Arch) -> list[LayerGroup]:
                 )
             ],
             equations=[Equation(label="Embedding", formula="h_0 = Embedding[input_ids]")],
+            weights=embedding_weights(a),
             param_count=a.V * a.D,
             active_param_count=a.V * a.D,
             repeat=1,
@@ -947,25 +1152,13 @@ def build_layer_groups(a: Arch) -> list[LayerGroup]:
         )
     )
 
-    order: list[tuple[str, str, str]] = []
-    buckets: dict[tuple[str, str, str], list[int]] = {}
-    for i in range(a.L):
-        sig = (a.kinds[i], "moe" if i in a.moe_set else "dense", a.override_key(i))
-        if sig not in buckets:
-            buckets[sig] = []
-            order.append(sig)
-        buckets[sig].append(i)
-
     attn_params = attention_param_breakdown(a)
-    for sig in order:
-        kind, ffn_kind, _ = sig
-        idx = buckets[sig]
+    for gid, sig, is_moe, idx in stack_signatures(a):
+        kind, ffn_kind = sig[0], sig[1]
         override = a.layer_overrides.get(idx[0], {})
-        is_moe = ffn_kind == "moe" and a.n_experts > 0
         fb = ffn_param_breakdown(a, is_moe)
         per_layer = attn_params["total"] + fb["total"] + 2 * a.D
         per_layer_active = attn_params["total"] + fb["active"] + 2 * a.D
-        gid = f"layers_{idx[0]}_{idx[-1]}" if idx[-1] != idx[0] else f"layer_{idx[0]}"
         groups.append(
             LayerGroup(
                 id=gid,
@@ -977,6 +1170,7 @@ def build_layer_groups(a: Arch) -> list[LayerGroup]:
                 norm=norm,
                 tensor_flow=transformer_tensor_flow(a, kind, is_moe, act_label),
                 equations=transformer_equations(a, kind, is_moe, act_label),
+                weights=block_weights(a, is_moe),
                 param_count=per_layer * len(idx),
                 active_param_count=per_layer_active * len(idx),
                 repeat=len(idx),
@@ -1014,6 +1208,7 @@ def build_layer_groups(a: Arch) -> list[LayerGroup]:
                 Equation(label="LM head", formula="logits = RMSNorm(h_L) · W_lm_headᵀ" if a.norm_type == "RMSNorm" else "logits = LayerNorm(h_L) · W_lm_headᵀ"),
                 Equation(label="Next token", formula="p(next) = softmax(logits / T)"),
             ],
+            weights=head_weights(a),
             param_count=head_params + a.D,
             active_param_count=head_params + a.D,
             repeat=1,

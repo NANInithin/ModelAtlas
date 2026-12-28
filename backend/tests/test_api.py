@@ -11,6 +11,7 @@ from backend import auth, byok, config as settings
 from backend import main
 from backend.analyzer import analyze
 from backend.errors import ModelNotFoundError
+from backend.ingestor import HFBundle
 from backend.main import app
 
 client = TestClient(app)
@@ -70,6 +71,29 @@ def test_presets_are_listed_and_loadable():
     assert spec["metrics"]["num_layers"] == 48
     assert spec["generator"] == "preset"
     assert client.get("/api/presets/minimax-m4").json()["source_type"] == "paper_url"
+
+
+def test_preset_toy_forward_pass_is_served():
+    body = client.get("/api/presets/qwen3-30b-a3b/toy").json()
+    assert body["version"] and body["model_name"] == "Qwen/Qwen3-30B-A3B"
+    assert [trace["group_id"] for trace in body["traces"]] == ["layers_0_47"]
+    assert body["traces"][0]["toy"]["hidden_size"] == 32
+    assert "hidden 32 instead of 2,048" in body["traces"][0]["scale_note"]
+    assert client.get("/api/presets/nope/toy").status_code == 404
+    assert client.get("/api/presets/..%2F..%2Fetc/toy").status_code in (400, 404)
+
+
+def test_toy_endpoint_runs_the_fetched_metadata(monkeypatch, tiny_config):
+    def fake_fetch(model_id, **kwargs):
+        return HFBundle(model_id=model_id, config=tiny_config)
+
+    monkeypatch.setattr(main, "fetch_hf_metadata", fake_fetch)
+    body = client.post("/api/toy", json={"model_id": "fake/model"}).json()
+    assert body["model_name"] == "fake/model"
+    assert [trace["group_id"] for trace in body["traces"]] == ["layers_0_1"]
+    assert body["traces"][0]["toy"]["hidden_size"] == 8  # small models run at their real size
+    assert client.post("/api/toy", json={}).status_code == 400
+    assert client.post("/api/toy", json={"model_id": "not a valid id!"}).status_code == 400
 
 
 def test_unknown_and_invalid_presets():

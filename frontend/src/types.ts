@@ -67,6 +67,27 @@ export interface Equation {
   formula: string;
 }
 
+/** One stored weight tensor, or a stack of identical ones (e.g. experts). */
+export interface WeightMatrix {
+  key: string;
+  label: string;
+  role: 'attention' | 'ffn' | 'router' | 'norm' | 'embedding' | 'head' | 'vision';
+  rows: number;
+  cols: number;
+  /** Parameters of one copy. */
+  params: number;
+  /** Copies the architecture defines (n_experts for a routed expert matrix). */
+  count: number;
+  /** Copies one token reads. */
+  active_count: number;
+  dtype: string;
+  bytes: number;
+  active_bytes: number;
+  /** False for a matrix that shares its storage with another one (tied LM head). */
+  stored: boolean;
+  note: string;
+}
+
 export interface LayerGroup {
   id: string;
   name: string;
@@ -78,6 +99,8 @@ export interface LayerGroup {
   norm: NormSpec;
   tensor_flow: TensorFlowStage[];
   equations: Equation[];
+  /** Every weight matrix of one block, with exact shapes. */
+  weights: WeightMatrix[];
   param_count: number;
   active_param_count: number;
   repeat: number;
@@ -147,6 +170,77 @@ export interface ArchitectureSpec {
  * An OpenAI-compatible endpoint a visitor sends with one request (bring your
  * own key). The server uses it for that request only and never stores the key.
  */
+/** Architecture dimensions, either of the real model or of its toy twin. */
+export interface ToyDims {
+  hidden_size: number;
+  num_heads: number;
+  num_kv_heads: number;
+  head_dim: number;
+  intermediate_size: number;
+  expert_intermediate_size: number;
+  shared_intermediate_size: number;
+  num_experts: number;
+  active_experts: number;
+  shared_experts: number;
+  q_lora_rank: number;
+  kv_lora_rank: number;
+  qk_nope_head_dim: number;
+  qk_rope_head_dim: number;
+  v_head_dim: number;
+}
+
+/** One attention head of the toy block and what its weights were built to do. */
+export interface ToyHead {
+  index: number;
+  label: string;
+  planted: boolean;
+}
+
+/** An activation tensor of the toy forward pass (row-major, rounded). */
+export interface ToyTensor {
+  key: string;
+  label: string;
+  shape: number[];
+  values: number[];
+}
+
+/** A toy weight matrix, or a stack of them ([count, rows, cols]). */
+export interface ToyMatrix {
+  key: string;
+  label: string;
+  shape: number[];
+  values: number[];
+}
+
+/** Forward pass of one transformer block at toy scale (see backend/toy.py). */
+export interface ToyTrace {
+  group_id: string;
+  attention_kind: string;
+  ffn_type: 'dense' | 'moe';
+  norm_type: string;
+  activation: string;
+  rope: boolean;
+  tokens: number;
+  real: ToyDims;
+  toy: ToyDims;
+  scale_note: string;
+  planted_note: string;
+  heads: ToyHead[];
+  tensors: ToyTensor[];
+  matrices: ToyMatrix[];
+  /** Experts the router picked per token, and their weights. */
+  topk: number[][];
+  topk_weights: number[][];
+}
+
+/** One toy trace per transformer group of a model. */
+export interface ToyBundle {
+  version: string;
+  model_name: string;
+  seed: number;
+  traces: ToyTrace[];
+}
+
 export interface LLMConfig {
   base_url: string;
   model: string;
