@@ -27,6 +27,21 @@ export interface AnalyzeRequest {
   llm?: LLMConfig;
 }
 
+export interface SessionStatus {
+  email: string | null;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const WRITE_HEADERS = { 'Content-Type': 'application/json', 'X-ModelAtlas-Request': '1' };
+
 /** Presets are bundled so the UI works with the backend offline. */
 const BUNDLED: Record<string, unknown> = {
   'qwen3-30b-a3b': qwen,
@@ -39,7 +54,7 @@ function asSpec(value: unknown): ArchitectureSpec {
   return value as ArchitectureSpec;
 }
 
-async function getJson<T>(path: string, init?: RequestInit): Promise<T> {
+async function apiRequest(path: string, init?: RequestInit): Promise<Response> {
   const response = await fetch(path, init);
   if (!response.ok) {
     let detail = response.status + ' ' + response.statusText;
@@ -50,9 +65,34 @@ async function getJson<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       /* keep the status line */
     }
-    throw new Error(detail);
+    throw new ApiError(response.status, detail);
   }
+  return response;
+}
+
+async function getJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await apiRequest(path, init);
   return (await response.json()) as T;
+}
+
+export async function fetchSession(): Promise<SessionStatus> {
+  try {
+    return await getJson<SessionStatus>('/api/auth/session');
+  } catch {
+    return { email: null };
+  }
+}
+
+export async function signIn(email: string, password: string): Promise<SessionStatus> {
+  return getJson<SessionStatus>('/api/auth/login', {
+    method: 'POST',
+    headers: WRITE_HEADERS,
+    body: JSON.stringify({ email, password }),
+  });
+}
+
+export async function signOut(): Promise<void> {
+  await apiRequest('/api/auth/logout', { method: 'POST', headers: WRITE_HEADERS });
 }
 
 export async function fetchHealth(): Promise<Health | null> {
@@ -85,7 +125,7 @@ export async function analyze(request: AnalyzeRequest): Promise<ArchitectureSpec
   return asSpec(
     await getJson<unknown>('/api/analyze', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: WRITE_HEADERS,
       body: JSON.stringify(request),
     }),
   );
@@ -100,7 +140,7 @@ export async function analyze(request: AnalyzeRequest): Promise<ArchitectureSpec
 export async function verifyLLM(llm: LLMConfig): Promise<LLMVerifyResult> {
   return getJson<LLMVerifyResult>('/api/llm/verify', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: WRITE_HEADERS,
     body: JSON.stringify({ llm }),
   });
 }

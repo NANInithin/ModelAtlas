@@ -55,30 +55,40 @@ verify_application() {
 import json
 from urllib.request import urlopen
 
-with urlopen("http://modelatlas-production:8000/api/health", timeout=5) as response:
+base = "http://modelatlas-production:8000"
+with urlopen(f"{base}/api/health", timeout=5) as response:
     if json.load(response)["status"] != "ok":
         raise SystemExit("ModelAtlas did not report a healthy status on the edge network")
+with urlopen(f"{base}/api/auth/session", timeout=5) as response:
+    if json.load(response) != {"email": None}:
+        raise SystemExit("ModelAtlas did not report an anonymous app session")
 '
 }
 
 verify_ingress() {
+    local phase=$1
     local status
     for _ in {1..10}; do
         if status=$(curl --noproxy '*' --silent --max-time 8 --output /dev/null \
             --write-out '%{http_code}' --resolve "$domain:443:127.0.0.1" \
-            "https://$domain/api/health") && [[ "$status" == 401 ]]; then
-            return 0
+            "https://$domain/api/health"); then
+            if [[ "$status" == 200 || "$status" == 401 || ( "$phase" == before && "$status" == 502 ) ]]; then
+                ingress_status=$status
+                return 0
+            fi
         fi
         sleep 3
     done
-    echo "Expected verified HTTPS and a login challenge at https://$domain/api/health (got ${status:-000})." >&2
+    echo "Expected a ModelAtlas HTTPS response at https://$domain/api/health (got ${status:-000})." >&2
     return 1
 }
 
 restore_previous() {
-    if [[ -n "$previous" ]]; then
+    # Older images rely on Caddy for access control. Roll back to them only
+    # while the original Caddy login is still active.
+    if [[ -n "$previous" && ( -f "$previous/app-auth" || "$initial_ingress_status" == 401 ) ]]; then
         compose "$previous" up -d --wait --wait-timeout 120 --pull missing
-    elif [[ -r "$root/compose.yaml" && -r "$root/release.env" ]]; then
+    elif [[ "$initial_ingress_status" == 401 && -r "$root/compose.yaml" && -r "$root/release.env" ]]; then
         # A first CI deployment may replace the earlier manually started Compose project.
         docker compose --project-name "$project" --env-file "$root/release.env" \
             --file "$root/compose.yaml" up -d --wait --wait-timeout 120 --pull never
@@ -88,10 +98,12 @@ restore_previous() {
 }
 
 compose "$candidate" config --quiet
-verify_ingress
+verify_ingress before
+initial_ingress_status=$ingress_status
 compose "$candidate" pull
 if compose "$candidate" up -d --wait --wait-timeout 120 --pull never &&
-    verify_application && verify_ingress &&
+    verify_application && verify_ingress after &&
+    touch "$candidate/app-auth" &&
     printf '%s\n' "$candidate" > "$root/current.new" &&
     mv -f -- "$root/current.new" "$root/current"; then
     printf 'production deployment verified at %s (%s)\n' "$sha" "$image"

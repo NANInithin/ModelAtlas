@@ -1,13 +1,15 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { AlertTriangle, CheckCircle2, Eye, EyeOff, Loader2, Trash2, X } from 'lucide-react';
 import type { LLMConfig } from '../types';
-import { verifyLLM } from '../lib/api';
+import { ApiError, verifyLLM } from '../lib/api';
 import { clearLLMConfig, saveLLMConfig, type LLMStorage, type StoredLLMConfig } from '../lib/llmConfig';
 import { LLM_PROVIDERS, providerForBaseUrl } from '../lib/llmProviders';
 
 export interface LlmSettingsProps {
   /** What is saved in this browser right now; the panel starts from it. */
   stored: StoredLLMConfig | null;
+  signedIn: boolean;
+  onSessionExpired: () => void;
   onClose: () => void;
   onChange: (stored: StoredLLMConfig | null) => void;
 }
@@ -27,7 +29,7 @@ function isValidBaseUrl(value: string): boolean {
  * The key is kept in this browser (the visitor chooses the scope) and sent
  * with each analysis request; the server uses it for that request only.
  */
-export function LlmSettings({ stored, onClose, onChange }: LlmSettingsProps) {
+export function LlmSettings({ stored, signedIn, onSessionExpired, onClose, onChange }: LlmSettingsProps) {
   const ids = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   const firstFieldRef = useRef<HTMLSelectElement>(null);
@@ -55,7 +57,7 @@ export function LlmSettings({ stored, onClose, onChange }: LlmSettingsProps) {
     if (event.key !== 'Tab') return;
     // Keep the focus inside the dialog while it is open.
     const focusable = dialogRef.current?.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), input:not([disabled]), select:not([disabled])',
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled])',
     );
     if (!focusable || focusable.length === 0) return;
     const first = focusable[0];
@@ -109,7 +111,7 @@ export function LlmSettings({ stored, onClose, onChange }: LlmSettingsProps) {
         setFeedback({ kind: 'error', text: result.error || 'The endpoint did not answer.' });
       }
     } catch (error) {
-      // A rejected endpoint (400) or an unreachable backend, not a provider failure.
+      if (error instanceof ApiError && error.status === 401) onSessionExpired();
       setFeedback({ kind: 'error', text: error instanceof Error ? error.message : String(error) });
     } finally {
       setTesting(false);
@@ -176,6 +178,9 @@ export function LlmSettings({ stored, onClose, onChange }: LlmSettingsProps) {
               explanations and for reading paper or blog URLs. Your key is sent with each analysis request to
               this site's server, used for that request only, and never stored or logged there.
             </p>
+            {!signedIn ? (
+              <p className="mt-2 text-xs leading-relaxed text-zinc-400">You can save settings here. Sign in to test or use your provider.</p>
+            ) : null}
           </div>
           <button
             type="button"
@@ -325,15 +330,21 @@ export function LlmSettings({ stored, onClose, onChange }: LlmSettingsProps) {
             >
               Save
             </button>
-            <button
-              type="button"
-              onClick={() => void handleTest()}
-              disabled={testing}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-atlas-line bg-atlas-bg px-3 text-xs font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 disabled:opacity-50"
-            >
-              {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
-              Test connection
-            </button>
+            {signedIn ? (
+              <button
+                type="button"
+                onClick={() => void handleTest()}
+                disabled={testing}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-atlas-line bg-atlas-bg px-3 text-xs font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 disabled:opacity-50"
+              >
+                {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                Test connection
+              </button>
+            ) : (
+              <a href="/sign-in?next=key" className="inline-flex h-8 items-center rounded-lg border border-atlas-line bg-atlas-bg px-3 text-xs font-medium text-cyan-200 hover:border-cyan-400/60 focus-visible:outline-2 focus-visible:outline-cyan-400">
+                Sign in to test connection
+              </a>
+            )}
             {stored ? (
               <button
                 type="button"

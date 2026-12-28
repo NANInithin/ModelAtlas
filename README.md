@@ -40,11 +40,13 @@ To run them separately:
 
 - **Hugging Face models**: fully analysed. Parameter counts, layer groups, tensor shapes and KV cache are computed in Python; the summary and explanations fall back to deterministic templates.
 - **Presets**: three pre-cached models are bundled with the frontend, so the UI is usable even with the backend offline.
-- **Paper / blog URLs**: need an LLM endpoint: the visitor's own key (see the next section) or `LLM_BASE_URL` + `LLM_MODEL` on the server. Hyperparameters are extracted by the model and every extracted value must be backed by a verbatim quote from the fetched text; without an endpoint the request returns HTTP 503.
+- **Paper / blog URLs**: require a signed-in account and an LLM endpoint. Use your own provider key or configure `LLM_BASE_URL` and `LLM_MODEL` on the server. Hyperparameters are extracted from the source with evidence quotes.
 
 ## Bring your own key
 
-The public site runs without a server-side LLM key. A visitor opens the settings panel (the key button in the top bar) and enters any OpenAI-compatible endpoint: base URL, model id and API key. The provider list only prefills the base URL; "Custom" takes any other endpoint.
+The public atlas runs without a server-side LLM key. Use **Sign in** in the top bar when you want to test or use an OpenAI-compatible provider. The adjacent key button opens the provider settings. You can save the base URL, model ID, and API key in your browser before signing in. The provider list prefills the base URL, and **Custom** accepts another endpoint.
+
+For local development, create or update an account with `.venv/bin/python -m backend.auth you@example.com`. The command prompts for a password and stores an Argon2 hash in `accounts.sqlite3` under the cache directory. Set `MODELATLAS_SESSION_SECURE=0` in `.env` for development over plain HTTP. Production uses secure cookies by default.
 
 - **Storage is the visitor's choice.** "Until I close this tab" keeps the key in `sessionStorage`, "On this device until I clear it" keeps it in `localStorage`. Nothing is saved until one of the two is chosen, and "Forget key" removes it again.
 - **Test connection** sends one short prompt to the endpoint and shows the reply or the provider's error.
@@ -71,12 +73,17 @@ Training specs (optimizer, precision, schedule, post-training, notes) are accept
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/api/health` | status, whether an LLM endpoint is configured and which, preset count |
+| GET | `/api/health` | status and preset count. Signed-in users can also see server LLM configuration |
 | GET | `/api/presets` | preset summaries |
 | GET | `/api/presets/{id}` | a full pre-cached `ArchitectureSpec` |
-| POST | `/api/analyze` | `{ "model_id": "Qwen/Qwen3-30B-A3B" }`, `{ "url": "https://arxiv.org/abs/..." }` or both; optional `llm: { base_url, model, api_key }` (bring your own key); `force_refresh` bypasses the cache |
-| POST | `/api/llm/verify` | `{ "llm": { base_url, model, api_key } }`: one short test prompt, answered with `{ ok, model, reply, error }`; 400 only for a malformed or disallowed endpoint |
-| DELETE | `/api/cache` | drop compiled specs |
+| GET | `/api/auth/session` | current account email or `null` |
+| POST | `/api/auth/login` | sign in with email and password |
+| POST | `/api/auth/logout` | revoke the current browser session |
+| POST | `/api/analyze` | Analyze a Hugging Face model ID, a paper or blog URL, or both. URL analysis, BYOK, configured server credentials, and `force_refresh` require sign-in |
+| POST | `/api/llm/verify` | Send a short test prompt to a BYOK provider. Requires sign-in |
+| DELETE | `/api/cache` | Drop compiled specs. Requires sign-in |
+
+Protected writes use the browser session cookie and the `X-ModelAtlas-Request: 1` header.
 
 ## Environment variables
 

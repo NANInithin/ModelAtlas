@@ -15,10 +15,13 @@ import traceback
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from . import config as settings
+from .auth import require_session, router as auth_router, session_email
 from .byok import EndpointError, describe_error, redact, validate_endpoint
 from .compiler import chat, compile_spec, make_client
 from .errors import ModelAtlasError
@@ -59,6 +62,14 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
+app.include_router(auth_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    # FastAPI's default validation response can include the submitted value.
+    details = [{key: error[key] for key in ("loc", "msg", "type")} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": details})
 
 
 def _normalize_model_id(raw: str) -> str:
@@ -121,15 +132,17 @@ def _load_preset(preset_id: str) -> ArchitectureSpec:
 
 
 @app.get("/api/health")
-def health() -> dict[str, Any]:
+def health(request: Request, response: Response) -> dict[str, Any]:
+    signed_in = session_email(request) is not None
+    response.headers["Cache-Control"] = "no-store"
     return {
         "status": "ok",
-        "llm_configured": settings.llm_configured(),
-        "model": settings.LLM_MODEL,
-        "base_url": settings.LLM_BASE_URL,
-        "api_key_set": bool(settings.LLM_API_KEY),
+        "llm_configured": signed_in and settings.llm_configured(),
+        "model": settings.LLM_MODEL if signed_in else "",
+        "base_url": settings.LLM_BASE_URL if signed_in else "",
+        "api_key_set": signed_in and bool(settings.LLM_API_KEY),
         "presets": len(_manifest()),
-        "cache_dir": str(settings.CACHE_DIR),
+        "cache_dir": str(settings.CACHE_DIR) if signed_in else "",
     }
 
 
@@ -159,13 +172,15 @@ def get_preset(preset_id: str) -> ArchitectureSpec:
 
 
 @app.post("/api/analyze", response_model=ArchitectureSpec)
-def analyze(request: AnalyzeRequest) -> ArchitectureSpec:
+def analyze(request: AnalyzeRequest, http_request: Request) -> ArchitectureSpec:
     model_id = _normalize_model_id(request.model_id) if request.model_id else None
     url = _normalize_url(request.url) if request.url else None
     if not model_id and not url:
         raise HTTPException(
             status_code=400, detail="Provide a Hugging Face model id and/or a paper / blog URL."
         )
+    if url or request.llm or request.force_refresh or settings.llm_configured() or settings.HF_TOKEN:
+        require_session(http_request)
     secret = ""
     scope = ""
     if request.llm is not None:
@@ -213,7 +228,7 @@ def analyze(request: AnalyzeRequest) -> ArchitectureSpec:
 
 
 @app.post("/api/llm/verify", response_model=LLMVerifyResult)
-def verify_llm(request: LLMVerifyRequest) -> LLMVerifyResult:
+def verify_llm(request: LLMVerifyRequest, http_request: Request) -> LLMVerifyResult:
     """Try an endpoint sent with the request (the settings panel's "Test connection").
 
     A provider failure is a normal answer here: ok is false and the reason is
@@ -221,6 +236,7 @@ def verify_llm(request: LLMVerifyRequest) -> LLMVerifyResult:
     is a bad request.
     """
 
+    require_session(http_request)
     llm = request.llm
     model = llm.model.strip()
     secret = llm.api_key.strip()
@@ -243,7 +259,8 @@ def verify_llm(request: LLMVerifyRequest) -> LLMVerifyResult:
 
 
 @app.delete("/api/cache")
-def clear_cache() -> dict[str, int]:
+def clear_cache(request: Request) -> dict[str, int]:
+    require_session(request)
     settings.ensure_dirs()
     removed = 0
     for path in settings.SPEC_CACHE_DIR.glob("*.json"):

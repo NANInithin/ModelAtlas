@@ -10,6 +10,8 @@ import {
   ImageDown,
   KeyRound,
   Loader2,
+  LogIn,
+  LogOut,
   Network,
   Search,
   Sparkles,
@@ -18,10 +20,13 @@ import type { ArchitectureSpec } from './types';
 import type { Selection } from './components/contracts';
 import {
   analyze,
+  ApiError,
   fetchHealth,
+  fetchSession,
   listPresets,
   loadPreset,
   parseQuery,
+  signOut,
   type Health,
   type PresetEntry,
 } from './lib/api';
@@ -79,7 +84,10 @@ export function App() {
   const [health, setHealth] = useState<Health | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   const [llm, setLlm] = useState<StoredLLMConfig | null>(() => loadLLMConfig());
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(() => new URLSearchParams(window.location.search).get('settings') === 'key');
+  const [email, setEmail] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
+  const activeLlm = email ? llm : null;
 
   const applySpec = useCallback((next: ArchitectureSpec) => {
     setSpec(next);
@@ -95,10 +103,11 @@ export function App() {
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const [entries, status] = await Promise.all([listPresets(), fetchHealth()]);
+      const [entries, status, session] = await Promise.all([listPresets(), fetchHealth(), fetchSession()]);
       if (cancelled) return;
       setPresets(entries);
       setHealth(status);
+      setEmail(session.email);
       if (!entries.length) return;
       try {
         const first = await loadPreset(entries[0].id);
@@ -138,28 +147,44 @@ export function App() {
         setError('Enter a Hugging Face model id (Qwen/Qwen3-30B-A3B) or a paper / blog URL.');
         return;
       }
+      if (request.url && !email) {
+        setError('Sign in before analyzing a paper or blog URL.');
+        return;
+      }
       setLoading(true);
       setError(null);
       try {
-        const next = await analyze({ ...request, llm: llm?.config });
+        const next = await analyze({ ...request, llm: activeLlm?.config });
         applySpec(next);
         setActivePreset(null);
         // A narrative was expected but did not come: say so and show the reason.
-        if ((llm || health?.llm_configured) && next.generator !== 'llm') {
+        if ((activeLlm || (email && health?.llm_configured)) && next.generator !== 'llm') {
           setError(
-            (llm ? 'Your LLM endpoint' : 'The LLM endpoint') +
+            (activeLlm ? 'Your LLM endpoint' : 'The LLM endpoint') +
               ' did not produce the narrative, so the explanations are template text. The reason is in the notes below.',
           );
           setNotesOpen(true);
         }
       } catch (err) {
+        if (err instanceof ApiError && err.status === 401) setEmail(null);
         setError(message(err));
       } finally {
         setLoading(false);
       }
     },
-    [applySpec, health?.llm_configured, llm, query],
+    [activeLlm, applySpec, email, health?.llm_configured, query],
   );
+
+  async function handleSignOut() {
+    setSigningOut(true);
+    try {
+      await signOut();
+      window.location.replace('/');
+    } catch (err) {
+      setError(message(err));
+      setSigningOut(false);
+    }
+  }
 
   const handleSelect = useCallback((next: Selection) => {
     setSelection(next);
@@ -243,20 +268,41 @@ export function App() {
           })}
         </nav>
 
+        {email ? (
+          <button
+            type="button"
+            onClick={() => void handleSignOut()}
+            disabled={signingOut}
+            title={email}
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-atlas-line bg-atlas-bg px-2.5 text-xs font-medium text-zinc-300 hover:border-zinc-600 focus-visible:outline-2 focus-visible:outline-cyan-400 disabled:opacity-50"
+          >
+            <LogOut aria-hidden="true" className="h-3.5 w-3.5" />
+            Sign out
+          </button>
+        ) : (
+          <a
+            href="/sign-in"
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border border-atlas-line bg-atlas-bg px-2.5 text-xs font-medium text-zinc-300 hover:border-zinc-600 focus-visible:outline-2 focus-visible:outline-cyan-400"
+          >
+            <LogIn aria-hidden="true" className="h-3.5 w-3.5" />
+            Sign in
+          </a>
+        )}
+
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
           aria-label="LLM settings"
-          title={llm ? 'Using your key: ' + llm.config.model : 'Bring your own key'}
+          title={activeLlm ? 'Using your key: ' + activeLlm.config.model : 'Bring your own key'}
           className={
             'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ' +
-            (llm
+            (activeLlm
               ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200 hover:bg-emerald-400/20'
               : 'border-atlas-line bg-atlas-bg text-zinc-400 hover:border-zinc-600 hover:text-zinc-200')
           }
         >
           <KeyRound className="h-3.5 w-3.5" />
-          <span className="hidden lg:inline">{llm ? 'Your key' : 'API key'}</span>
+          <span className="hidden lg:inline">{activeLlm ? 'Your key' : 'API key'}</span>
         </button>
       </header>
 
@@ -283,15 +329,15 @@ export function App() {
           <span
             className={
               'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' +
-              (llm || health?.llm_configured ? 'bg-emerald-400' : 'bg-zinc-600')
+              (activeLlm || (email && health?.llm_configured) ? 'bg-emerald-400' : 'bg-zinc-600')
             }
           />
-          <span className="truncate" title={llm ? llm.config.base_url : undefined}>
-            {llm
-              ? 'Using your key · ' + llm.config.model
+          <span className="truncate" title={activeLlm?.config.base_url}>
+            {activeLlm
+              ? 'Using your key · ' + activeLlm.config.model
               : health === null
                 ? 'Backend offline - showing bundled presets'
-                : health.llm_configured
+                : email && health.llm_configured
                   ? health.model + ' narrative enabled' + (health.api_key_set ? '' : ' (no API key)')
                   : 'No LLM endpoint configured - deterministic mode'}
           </span>
@@ -437,7 +483,13 @@ export function App() {
       </main>
 
       {settingsOpen ? (
-        <LlmSettings stored={llm} onClose={() => setSettingsOpen(false)} onChange={setLlm} />
+        <LlmSettings
+          stored={llm}
+          signedIn={email !== null}
+          onSessionExpired={() => setEmail(null)}
+          onClose={() => setSettingsOpen(false)}
+          onChange={setLlm}
+        />
       ) : null}
     </div>
   );

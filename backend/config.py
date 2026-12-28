@@ -66,6 +66,9 @@ LLM_TIMEOUT = _timeout()
 # private, loopback or link-local address.  Only for self-hosted instances.
 BYOK_ALLOW_PRIVATE = _env("MODELATLAS_BYOK_ALLOW_PRIVATE").lower() in {"1", "true", "yes", "on"}
 
+# Set to 0 only for local development over HTTP.
+SESSION_SECURE = _env("MODELATLAS_SESSION_SECURE", "1").lower() not in {"0", "false", "no", "off"}
+
 HF_TOKEN = _env("HF_TOKEN") or None
 
 CORS_ORIGINS = [

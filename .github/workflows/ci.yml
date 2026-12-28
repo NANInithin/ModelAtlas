@@ -125,8 +125,10 @@ jobs:
           index = get("/")
           asset = re.search(rb'<script[^>]+src="(/assets/[^"\s]+)"', index)
           assert asset and get(asset.group(1).decode())
+          assert get("/sign-in") == index
           health = json.loads(get("/api/health"))
           assert health["status"] == "ok" and not health["api_key_set"]
+          assert json.loads(get("/api/auth/session")) == {"email": None}
           assert json.loads(get("/api/presets"))
           try:
               get("/api/nonexistent")

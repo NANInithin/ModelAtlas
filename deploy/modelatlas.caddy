@@ -1,13 +1,8 @@
 # Caddy site snippet for modelatlas.naninithin.me.
 #
-# Install once in AgentKeireki's shared staging Caddyfile. Store the bcrypt
-# password hash in /config/modelatlas-users.caddy inside the Caddy container.
+# Install in AgentKeireki's shared staging Caddyfile after ModelAtlas app auth is live.
 modelatlas.naninithin.me {
 	encode zstd gzip
-
-	basic_auth {
-		import /config/modelatlas-users.caddy
-	}
 
 	reverse_proxy modelatlas-production:8000 {
 		header_up -Authorization

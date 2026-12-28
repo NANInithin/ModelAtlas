@@ -7,20 +7,37 @@ import socket
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import byok, config as settings
+from backend import auth, byok, config as settings
 from backend import main
 from backend.analyzer import analyze
 from backend.errors import ModelNotFoundError
 from backend.main import app
 
 client = TestClient(app)
+AUTH_HEADER = {"X-ModelAtlas-Request": "1"}
+IDENTITY = {"email": "atlas@example.test", "password": "operator-test-password"}
 
 
-def test_health(monkeypatch):
+@pytest.fixture
+def account(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "CACHE_DIR", tmp_path)
+    monkeypatch.setattr(settings, "SESSION_SECURE", True)
+    auth.set_password(**IDENTITY)
+
+
+@pytest.fixture
+def signed_in(account):
+    with TestClient(app, base_url="https://testserver", headers=AUTH_HEADER) as browser:
+        response = browser.post("/api/auth/login", json=IDENTITY)
+        assert response.status_code == 200
+        yield browser
+
+
+def test_health(monkeypatch, signed_in):
     monkeypatch.setattr(settings, "LLM_BASE_URL", "https://llm.example.test/v1")
     monkeypatch.setattr(settings, "LLM_MODEL", "example-model")
     monkeypatch.setattr(settings, "LLM_API_KEY", "")
-    response = client.get("/api/health")
+    response = signed_in.get("/api/health")
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
@@ -29,6 +46,9 @@ def test_health(monkeypatch):
     assert body["base_url"] == "https://llm.example.test/v1"
     assert body["api_key_set"] is False  # keyless local servers are supported
     assert body["presets"] >= 2
+    guest = client.get("/api/health").json()
+    assert guest["model"] == guest["base_url"] == guest["cache_dir"] == ""
+    assert guest["llm_configured"] is False
 
 
 def test_health_without_an_llm_endpoint(monkeypatch):
@@ -63,7 +83,7 @@ def test_analyze_input_validation():
     assert client.post("/api/analyze", json={"url": "ftp://example.com"}).status_code == 400
 
 
-def test_analyze_compiles_once_then_serves_the_cache(monkeypatch, tmp_path, tiny_config):
+def test_analyze_compiles_once_then_serves_the_cache(monkeypatch, tmp_path, tiny_config, signed_in):
     monkeypatch.setattr(settings, "SPEC_CACHE_DIR", tmp_path)
     monkeypatch.setattr(settings, "LLM_BASE_URL", "")
     monkeypatch.setattr(settings, "LLM_MODEL", "")
@@ -81,7 +101,7 @@ def test_analyze_compiles_once_then_serves_the_cache(monkeypatch, tmp_path, tiny
     assert second["cache_hit"] is True
     assert calls == [("fake/model", None)]
     assert len(list(tmp_path.glob("*.json"))) == 1
-    refreshed = client.post("/api/analyze", json={"model_id": "fake/model", "force_refresh": True}).json()
+    refreshed = signed_in.post("/api/analyze", json={"model_id": "fake/model", "force_refresh": True}).json()
     assert refreshed["cache_hit"] is False
     assert len(calls) == 2
 
@@ -96,10 +116,12 @@ def test_analyze_maps_domain_errors(monkeypatch):
     assert response.json()["detail"] == "no such repo"
 
 
-def test_clear_cache(monkeypatch, tmp_path):
+def test_clear_cache(monkeypatch, tmp_path, signed_in):
     monkeypatch.setattr(settings, "SPEC_CACHE_DIR", tmp_path)
     (tmp_path / "a.json").write_text("{}")
-    assert client.delete("/api/cache").json() == {"removed": 1}
+    assert client.delete("/api/cache").status_code == 401
+    assert (tmp_path / "a.json").exists()
+    assert signed_in.delete("/api/cache").json() == {"removed": 1}
     assert list(tmp_path.glob("*.json")) == []
 
 
@@ -118,7 +140,7 @@ def _public_dns(monkeypatch) -> None:
     )
 
 
-def test_analyze_with_a_visitor_endpoint_is_scoped_per_model(monkeypatch, tmp_path, tiny_config):
+def test_analyze_with_a_visitor_endpoint_is_scoped_per_model(monkeypatch, tmp_path, tiny_config, signed_in):
     _public_dns(monkeypatch)
     monkeypatch.setattr(settings, "SPEC_CACHE_DIR", tmp_path)
     monkeypatch.setattr(settings, "LLM_BASE_URL", "")
@@ -135,16 +157,16 @@ def test_analyze_with_a_visitor_endpoint_is_scoped_per_model(monkeypatch, tmp_pa
 
     monkeypatch.setattr(main, "compile_spec", fake_compile)
     key = {"base_url": "https://llm.example.test/v1", "model": "model-a", "api_key": "visitor-secret-123"}
-    first = client.post("/api/analyze", json={"model_id": "fake/model", "llm": key}).json()
+    first = signed_in.post("/api/analyze", json={"model_id": "fake/model", "llm": key}).json()
     assert first["cache_hit"] is False and first["generator_model"] == "model-a"
-    again = client.post("/api/analyze", json={"model_id": "fake/model", "llm": key}).json()
+    again = signed_in.post("/api/analyze", json={"model_id": "fake/model", "llm": key}).json()
     assert again["cache_hit"] is True
     assert len(seen) == 1
     assert seen[0]["llm"] == key  # the key reaches the compiler, and nothing else
 
     # another model, or the server's own configuration, is another cache entry
-    client.post("/api/analyze", json={"model_id": "fake/model", "llm": dict(key, model="model-b")})
-    client.post("/api/analyze", json={"model_id": "fake/model"})
+    signed_in.post("/api/analyze", json={"model_id": "fake/model", "llm": dict(key, model="model-b")})
+    signed_in.post("/api/analyze", json={"model_id": "fake/model"})
     assert len(seen) == 3
     assert seen[2]["llm"] is None
     cached = list(tmp_path.glob("*.json"))
@@ -152,11 +174,11 @@ def test_analyze_with_a_visitor_endpoint_is_scoped_per_model(monkeypatch, tmp_pa
     assert "visitor-secret-123" not in "".join(path.read_text() for path in cached)
 
 
-def test_analyze_refuses_a_private_endpoint(monkeypatch, tmp_path):
+def test_analyze_refuses_a_private_endpoint(monkeypatch, tmp_path, signed_in):
     monkeypatch.setattr(settings, "SPEC_CACHE_DIR", tmp_path)
     calls: list[str] = []
     monkeypatch.setattr(main, "compile_spec", lambda model_id=None, url=None, llm=None: calls.append(model_id))
-    response = client.post(
+    response = signed_in.post(
         "/api/analyze",
         json={
             "model_id": "fake/model",
@@ -168,8 +190,8 @@ def test_analyze_refuses_a_private_endpoint(monkeypatch, tmp_path):
     assert calls == []
 
 
-def test_analyze_needs_a_model_for_a_visitor_endpoint():
-    response = client.post(
+def test_analyze_needs_a_model_for_a_visitor_endpoint(signed_in):
+    response = signed_in.post(
         "/api/analyze",
         json={"model_id": "fake/model", "llm": {"base_url": "https://llm.example.test/v1", "model": "  ", "api_key": "k"}},
     )
@@ -177,7 +199,7 @@ def test_analyze_needs_a_model_for_a_visitor_endpoint():
     assert "model id" in response.json()["detail"]
 
 
-def test_a_missing_narrative_is_not_cached(monkeypatch, tmp_path, tiny_config):
+def test_a_missing_narrative_is_not_cached(monkeypatch, tmp_path, tiny_config, signed_in):
     """A wrong key must not stick: the next request has to try again."""
 
     _public_dns(monkeypatch)
@@ -190,13 +212,13 @@ def test_a_missing_narrative_is_not_cached(monkeypatch, tmp_path, tiny_config):
 
     monkeypatch.setattr(main, "compile_spec", fake_compile)
     body = {"model_id": "fake/model", "llm": {"base_url": "https://llm.example.test/v1", "model": "m", "api_key": "k"}}
-    client.post("/api/analyze", json=body)
-    client.post("/api/analyze", json=body)
+    signed_in.post("/api/analyze", json=body)
+    signed_in.post("/api/analyze", json=body)
     assert len(calls) == 2
     assert list(tmp_path.glob("*.json")) == []
 
 
-def test_analyze_never_returns_the_key(monkeypatch, tmp_path):
+def test_analyze_never_returns_the_key(monkeypatch, tmp_path, signed_in):
     _public_dns(monkeypatch)
     monkeypatch.setattr(settings, "SPEC_CACHE_DIR", tmp_path)
     secret = "visitor-secret-123"
@@ -205,7 +227,7 @@ def test_analyze_never_returns_the_key(monkeypatch, tmp_path):
         raise RuntimeError(f"provider said: Incorrect API key provided: {secret}")
 
     monkeypatch.setattr(main, "compile_spec", boom)
-    response = client.post(
+    response = signed_in.post(
         "/api/analyze",
         json={
             "model_id": "fake/model",
@@ -217,7 +239,7 @@ def test_analyze_never_returns_the_key(monkeypatch, tmp_path):
     assert "***" in response.json()["detail"]
 
 
-def test_verify_reports_a_working_endpoint(monkeypatch):
+def test_verify_reports_a_working_endpoint(monkeypatch, signed_in):
     _public_dns(monkeypatch)
     seen: dict = {}
 
@@ -232,7 +254,7 @@ def test_verify_reports_a_working_endpoint(monkeypatch):
 
     monkeypatch.setattr(main, "make_client", fake_make_client)
     monkeypatch.setattr(main, "chat", fake_chat)
-    response = client.post(
+    response = signed_in.post(
         "/api/llm/verify",
         json={"llm": {"base_url": "https://llm.example.test/v1", "model": "model-a", "api_key": "visitor-secret-123"}},
     )
@@ -243,7 +265,7 @@ def test_verify_reports_a_working_endpoint(monkeypatch):
     assert seen["kwargs"]["max_retries"] == 0
 
 
-def test_verify_reports_a_provider_failure_without_the_key(monkeypatch):
+def test_verify_reports_a_provider_failure_without_the_key(monkeypatch, signed_in):
     _public_dns(monkeypatch)
     secret = "visitor-secret-123"
 
@@ -252,7 +274,7 @@ def test_verify_reports_a_provider_failure_without_the_key(monkeypatch):
 
     monkeypatch.setattr(main, "make_client", lambda llm, **kwargs: "client")
     monkeypatch.setattr(main, "chat", failing_chat)
-    body = client.post(
+    body = signed_in.post(
         "/api/llm/verify",
         json={"llm": {"base_url": "https://llm.example.test/v1", "model": "m", "api_key": secret}},
     ).json()
@@ -261,9 +283,60 @@ def test_verify_reports_a_provider_failure_without_the_key(monkeypatch):
     assert "401" in body["error"]
 
 
-def test_verify_refuses_a_private_endpoint():
-    response = client.post(
+def test_verify_refuses_a_private_endpoint(signed_in):
+    response = signed_in.post(
         "/api/llm/verify",
         json={"llm": {"base_url": "http://169.254.169.254/v1", "model": "m", "api_key": "k"}},
     )
     assert response.status_code == 400
+
+
+def test_login_is_optional_and_cookie_is_secure(account):
+    with TestClient(app, base_url="https://testserver", headers=AUTH_HEADER) as browser:
+        assert browser.get("/api/auth/session").json() == {"email": None}
+        assert browser.get("/api/presets").status_code == 200
+        response = browser.post("/api/auth/login", json=IDENTITY)
+        assert response.json() == {"email": IDENTITY["email"]}
+        cookie = response.headers["set-cookie"]
+        assert cookie.startswith("__Host-modelatlas-session=")
+        assert {"HttpOnly", "SameSite=strict", "Secure", "Path=/"} <= set(cookie.split("; "))
+        token = browser.cookies["__Host-modelatlas-session"]
+        assert browser.get("/api/auth/session").json() == {"email": IDENTITY["email"]}
+        assert browser.post("/api/auth/logout").status_code == 204
+        browser.cookies.set("__Host-modelatlas-session", token)
+        assert browser.get("/api/auth/session").json() == {"email": None}
+
+
+def test_cross_origin_writes_rejected(signed_in, monkeypatch):
+    monkeypatch.setattr(settings, "CORS_ORIGINS", ["https://testserver"])
+    headers = {"Origin": "https://unrelated.example.test"}
+    assert signed_in.post("/api/auth/login", json=IDENTITY, headers=headers).status_code == 403
+    assert signed_in.post("/api/auth/logout", headers=headers).status_code == 403
+    assert signed_in.delete("/api/cache", headers=headers).status_code == 403
+    assert signed_in.get("/api/auth/session").json()["email"] == IDENTITY["email"]
+
+
+def test_protected_requests_require_login_before_external_work(monkeypatch):
+    def forbid(*args, **kwargs):
+        pytest.fail("Unauthenticated request reached provider or source ingestion")
+
+    monkeypatch.setattr(main, "compile_spec", forbid)
+    monkeypatch.setattr(main, "make_client", forbid)
+    llm = {"base_url": "https://llm.example.test/v1", "model": "m", "api_key": "fixture-key"}
+    assert client.post("/api/analyze", json={"url": "https://paper.example.test/"}).status_code == 401
+    assert client.post("/api/analyze", json={"model_id": "fake/model", "llm": llm}).status_code == 401
+    assert client.post("/api/analyze", json={"model_id": "fake/model", "force_refresh": True}).status_code == 401
+    assert client.post("/api/llm/verify", json={"llm": llm}).status_code == 401
+
+
+def test_invalid_login_payload_omits_password(account):
+    secret = "fixture-password-that-must-stay-out-of-the-response"
+    response = client.post("/api/auth/login", json={**IDENTITY, "password": secret * 4}, headers=AUTH_HEADER)
+    assert response.status_code == 422
+    assert secret not in response.text
+
+
+def test_rotating_password_revokes_sessions(signed_in):
+    auth.set_password(IDENTITY["email"], "another-fixture-password")
+    assert signed_in.get("/api/auth/session").json() == {"email": None}
+    assert signed_in.post("/api/auth/login", json=IDENTITY).status_code == 401
