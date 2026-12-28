@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -46,6 +46,7 @@ import { LayerInspector } from './components/LayerInspector';
 import { InfographicPoster } from './components/InfographicPoster';
 import { LayerDetailDrawer } from './components/LayerDetailDrawer';
 import { LlmSettings } from './components/LlmSettings';
+import { PresetMenu } from './components/PresetMenu';
 
 type Mode = 'mindmap' | 'inspector' | 'poster';
 
@@ -83,6 +84,9 @@ export function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [health, setHealth] = useState<Health | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const [summaryOverflow, setSummaryOverflow] = useState(false);
+  const summaryRef = useRef<HTMLParagraphElement>(null);
   const [llm, setLlm] = useState<StoredLLMConfig | null>(() => loadLLMConfig());
   const [settingsOpen, setSettingsOpen] = useState(() => new URLSearchParams(window.location.search).get('settings') === 'key');
   const [email, setEmail] = useState<string | null>(null);
@@ -98,7 +102,19 @@ export function App() {
     );
     setDrawerOpen(false);
     setNotesOpen(false);
+    setSummaryOpen(false);
   }, []);
+
+  // The summary collapses to one line; the toggle shows only when it does not fit.
+  useLayoutEffect(() => {
+    const node = summaryRef.current;
+    if (!node || summaryOpen) return;
+    const measure = () => setSummaryOverflow(node.scrollWidth > node.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [spec?.summary, summaryOpen]);
 
   useEffect(() => {
     let cancelled = false;
@@ -207,6 +223,14 @@ export function App() {
   }, []);
 
   const metrics = spec?.metrics;
+  const narrativeReady = activeLlm !== null || (email !== null && health?.llm_configured === true);
+  const statusText = activeLlm
+    ? 'Using your key · ' + activeLlm.config.model
+    : health === null
+      ? 'Backend offline - showing bundled presets'
+      : email && health.llm_configured
+        ? health.model + ' narrative enabled' + (health.api_key_set ? '' : ' (no API key)')
+        : 'No LLM endpoint configured - deterministic mode';
   const sourceHref = spec?.source.model_id
     ? 'https://huggingface.co/' + spec.source.model_id
     : (spec?.source.url ?? null);
@@ -268,6 +292,12 @@ export function App() {
           })}
         </nav>
 
+        <PresetMenu
+          presets={presets}
+          activePreset={activePreset}
+          onChoose={(id) => void choosePreset(id)}
+        />
+
         {email ? (
           <button
             type="button"
@@ -293,7 +323,7 @@ export function App() {
           type="button"
           onClick={() => setSettingsOpen(true)}
           aria-label="LLM settings"
-          title={activeLlm ? 'Using your key: ' + activeLlm.config.model : 'Bring your own key'}
+          title={statusText}
           className={
             'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ' +
             (activeLlm
@@ -303,46 +333,12 @@ export function App() {
         >
           <KeyRound className="h-3.5 w-3.5" />
           <span className="hidden lg:inline">{activeLlm ? 'Your key' : 'API key'}</span>
+          <span
+            aria-hidden="true"
+            className={'h-1.5 w-1.5 shrink-0 rounded-full ' + (narrativeReady ? 'bg-emerald-400' : 'bg-zinc-600')}
+          />
         </button>
       </header>
-
-      {/* presets + status */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-atlas-line bg-atlas-bg px-4 py-2">
-        <span className="text-[11px] font-medium uppercase tracking-[0.12em] text-zinc-600">Presets</span>
-        {presets.map((preset) => (
-          <button
-            key={preset.id}
-            type="button"
-            onClick={() => void choosePreset(preset.id)}
-            title={preset.description}
-            className={
-              'rounded-full px-2.5 py-1 text-xs font-medium transition ' +
-              (activePreset === preset.id
-                ? 'bg-cyan-400/15 text-cyan-200 ring-1 ring-inset ring-cyan-400/40'
-                : 'bg-zinc-900 text-zinc-400 ring-1 ring-inset ring-zinc-800 hover:text-zinc-200')
-            }
-          >
-            {preset.id}
-          </button>
-        ))}
-        <div className="ml-auto flex min-w-0 items-center gap-2 text-[11px] text-zinc-500">
-          <span
-            className={
-              'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' +
-              (activeLlm || (email && health?.llm_configured) ? 'bg-emerald-400' : 'bg-zinc-600')
-            }
-          />
-          <span className="truncate" title={activeLlm?.config.base_url}>
-            {activeLlm
-              ? 'Using your key · ' + activeLlm.config.model
-              : health === null
-                ? 'Backend offline - showing bundled presets'
-                : email && health.llm_configured
-                  ? health.model + ' narrative enabled' + (health.api_key_set ? '' : ' (no API key)')
-                  : 'No LLM endpoint configured - deterministic mode'}
-          </span>
-        </div>
-      </div>
 
       {error ? (
         <div className="flex items-start gap-2 border-b border-rose-500/20 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
@@ -380,7 +376,23 @@ export function App() {
                   </a>
                 ) : null}
               </div>
-              <p className="mt-1 text-xs leading-relaxed text-zinc-400">{spec.summary}</p>
+              <p
+                ref={summaryRef}
+                title={summaryOpen ? undefined : spec.summary}
+                className={'mt-1 text-xs text-zinc-400' + (summaryOpen ? '' : ' truncate')}
+              >
+                {spec.summary}
+              </p>
+              {summaryOverflow ? (
+                <button
+                  type="button"
+                  onClick={() => setSummaryOpen((open) => !open)}
+                  aria-expanded={summaryOpen}
+                  className="mt-0.5 text-[11px] font-medium text-cyan-300/80 hover:text-cyan-200"
+                >
+                  {summaryOpen ? 'Show less' : 'Read more'}
+                </button>
+              ) : null}
             </div>
 
             <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
