@@ -104,7 +104,7 @@ jobs:
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag "$MODELATLAS_IMAGE" .
-          docker network create agentkeireki-edge
+          docker network create friday-net
           compose=(docker compose --project-name modelatlas-ci --file deploy/compose.yaml)
           trap '"${compose[@]}" down --volumes' EXIT
           "${compose[@]}" up -d --wait --wait-timeout 120 --pull never

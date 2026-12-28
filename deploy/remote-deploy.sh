@@ -20,7 +20,7 @@ source_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 
 exec 9>"$root/deploy.lock"
 flock -w 180 9
-docker network inspect agentkeireki-edge > /dev/null
+docker network inspect friday-net > /dev/null
 
 previous=
 if [[ -f "$root/current" ]]; then
@@ -51,7 +51,7 @@ compose() {
 }
 
 verify_application() {
-    docker run --rm --network agentkeireki-edge --entrypoint python "$image" -c '
+    docker run --rm --network friday-net --entrypoint python "$image" -c '
 import json
 from urllib.request import urlopen
 

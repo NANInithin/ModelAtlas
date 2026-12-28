@@ -20,4 +20,4 @@ volumes:
 networks:
   edge:
     external: true
-    name: agentkeireki-edge
+    name: friday-net
