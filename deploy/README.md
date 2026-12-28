@@ -1,6 +1,6 @@
 # Deploy ModelAtlas on UpCloud
 
-ModelAtlas uses the `modelatlas-production` Compose project on `friday`. The container serves the frontend and API on `agentkeireki-edge` at `modelatlas-production:8000`. AgentKeireki's existing staging Caddy terminates public HTTPS for `modelatlas.naninithin.me`. The Compose project publishes zero host ports and keeps its cache in `modelatlas-production_cache`.
+ModelAtlas uses the `modelatlas-production` Compose project on `friday`. The container serves the frontend and API on `friday-net` at `modelatlas-production:8000`. AgentKeireki's existing staging Caddy terminates public HTTPS for `modelatlas.naninithin.me`. The Compose project publishes zero host ports and keeps its cache in `modelatlas-production_cache`.
 
 CI builds and smoke-tests the image after the backend, frontend and deployment checks pass on `main`. It publishes the tested container to `ghcr.io/naninithin/modelatlas` and records its digest in the successful CI run. The manual **Deploy** workflow uses that digest and joins the tailnet for the duration of the deploy. The server verifies HTTPS ingress, the model API, and the app session endpoint before recording the release.
 
@@ -11,7 +11,7 @@ Run the server commands as `naninithin` through the operator's usual Tailscale c
 ```bash
 docker info --format '{{.Architecture}}'
 docker compose version
-docker network inspect agentkeireki-edge --format '{{.Name}}'
+docker network inspect friday-net --format '{{.Name}}'
 sudo install -d -m 0750 -o "$(id -un)" -g "$(id -gn)" /opt/modelatlas
 if [ ! -e /opt/modelatlas/production.env ]; then
     (umask 077; printf '%s\n' 'MODELATLAS_CORS_ORIGINS=https://modelatlas.naninithin.me' \
