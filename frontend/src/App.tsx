@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Box,
   Boxes,
   ChevronDown,
   ChevronUp,
@@ -48,13 +49,17 @@ import { LayerDetailDrawer } from './components/LayerDetailDrawer';
 import { LlmSettings } from './components/LlmSettings';
 import { PresetMenu } from './components/PresetMenu';
 
-type Mode = 'mindmap' | 'inspector' | 'poster';
+type Mode = 'mindmap' | 'inspector' | 'poster' | '3d';
 
 const MODES: { id: Mode; label: string; icon: typeof Network }[] = [
   { id: 'mindmap', label: 'Mindmap', icon: Network },
   { id: 'inspector', label: 'Forward pass', icon: Activity },
   { id: 'poster', label: 'Poster', icon: ImageDown },
+  { id: '3d', label: '3D', icon: Box },
 ];
+
+// three.js is only downloaded when the 3D view is opened.
+const SceneView = lazy(() => import('./components/three/SceneView'));
 
 const SOURCE_LABEL: Record<ArchitectureSpec['source_type'], string> = {
   huggingface: 'Hugging Face',
@@ -478,6 +483,20 @@ export function App() {
             onChangeSelection={handleInspectorChange}
             onOpenDetails={handleOpenDetails}
           />
+        ) : mode === '3d' ? (
+          <Suspense
+            fallback={<div className="flex h-full items-center justify-center text-sm text-zinc-500">Loading the 3D view...</div>}
+          >
+            <SceneView
+              spec={spec}
+              selection={selection}
+              onChangeSelection={handleInspectorChange}
+              onOpenDetails={handleOpenDetails}
+              onInspect={handleInspect}
+              presets={presets}
+              activePreset={activePreset}
+            />
+          </Suspense>
         ) : (
           <InfographicPoster spec={spec} />
         )}

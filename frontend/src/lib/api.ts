@@ -1,4 +1,4 @@
-import type { ArchitectureSpec, LLMConfig, LLMVerifyResult } from '../types';
+import type { ArchitectureSpec, LLMConfig, LLMVerifyResult, ToyBundle } from '../types';
 import bundledIndex from '../presets/index.json';
 import qwen from '../presets/qwen3-30b-a3b.json';
 import deepseek from '../presets/deepseek-v3.json';
@@ -8,6 +8,8 @@ export interface PresetEntry {
   id: string;
   file: string;
   description: string;
+  /** Toy-scale forward pass bundled with the preset, when there is one. */
+  toy?: string;
 }
 
 export interface Health {
@@ -118,6 +120,44 @@ export async function loadPreset(id: string): Promise<ArchitectureSpec> {
     const bundled = BUNDLED[id];
     if (bundled) return asSpec(bundled);
     throw error;
+  }
+}
+
+/** Toy forward passes are bundled like the presets, but loaded only on demand. */
+const BUNDLED_TOY: Record<string, () => Promise<{ default: unknown }>> = {
+  'qwen3-30b-a3b': () => import('../presets/qwen3-30b-a3b.toy.json'),
+  'deepseek-v3': () => import('../presets/deepseek-v3.toy.json'),
+  'minimax-m4': () => import('../presets/minimax-m4.toy.json'),
+};
+
+/**
+ * Toy-scale forward pass of a model's blocks (see backend/toy.py): bundled
+ * with a preset, computed by the backend for any other Hugging Face model.
+ * Resolves to null when there is none (paper-only models, backend offline).
+ */
+export async function loadToy(spec: ArchitectureSpec, presetId: string | null): Promise<ToyBundle | null> {
+  const bundled = presetId ? BUNDLED_TOY[presetId] : undefined;
+  if (presetId && bundled) {
+    try {
+      return (await getJson<unknown>('/api/presets/' + encodeURIComponent(presetId) + '/toy')) as ToyBundle;
+    } catch {
+      try {
+        return (await bundled()).default as ToyBundle;
+      } catch {
+        return null;
+      }
+    }
+  }
+  const modelId = spec.source.model_id;
+  if (!modelId) return null;
+  try {
+    return (await getJson<unknown>('/api/toy', {
+      method: 'POST',
+      headers: WRITE_HEADERS,
+      body: JSON.stringify({ model_id: modelId }),
+    })) as ToyBundle;
+  } catch {
+    return null;
   }
 }
 

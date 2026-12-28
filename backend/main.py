@@ -1,4 +1,4 @@
-"""FastAPI application: /api/analyze, /api/presets, /api/health, /api/cache, /api/llm/verify.
+"""FastAPI application: /api/analyze, /api/presets, /api/toy, /api/health, /api/cache, /api/llm/verify.
 
 Run from the project root:
 
@@ -23,8 +23,10 @@ from fastapi.responses import JSONResponse
 from . import config as settings
 from .auth import require_session, router as auth_router, session_email
 from .byok import EndpointError, describe_error, redact, validate_endpoint
+from .analyzer import Arch
 from .compiler import chat, compile_spec, make_client
 from .errors import ModelAtlasError
+from .ingestor import fetch_hf_metadata
 from .schemas import (
     AnalyzeRequest,
     ArchitectureSpec,
@@ -32,12 +34,15 @@ from .schemas import (
     LLMVerifyRequest,
     LLMVerifyResult,
     PresetSummary,
+    ToyBundle,
+    ToyRequest,
 )
+from .toy import build_bundle
 
 log = logging.getLogger("modelatlas")
 
 # Bump to invalidate every cached spec (e.g. after changing prompts or math).
-CACHE_VERSION = "1"
+CACHE_VERSION = "2"
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][\w.\-]*(?:/[A-Za-z0-9][\w.\-]*)?$")
 PRESET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9\-]*$")
 URL_RE = re.compile(r"^https?://\S+$", re.I)
@@ -169,6 +174,45 @@ def list_presets() -> list[PresetSummary]:
 @app.get("/api/presets/{preset_id}", response_model=ArchitectureSpec)
 def get_preset(preset_id: str) -> ArchitectureSpec:
     return _load_preset(preset_id)
+
+
+@app.get("/api/presets/{preset_id}/toy", response_model=ToyBundle)
+def get_preset_toy(preset_id: str) -> ToyBundle:
+    """Toy-scale forward pass bundled with a preset (see backend/toy.py)."""
+
+    if not PRESET_ID_RE.match(preset_id):
+        raise HTTPException(status_code=400, detail="Invalid preset id.")
+    path = settings.PRESETS_DIR / f"{preset_id}.toy.json"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail=f"No toy forward pass is bundled for preset '{preset_id}'.")
+    return ToyBundle.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+@app.post("/api/toy", response_model=ToyBundle)
+def toy(request: ToyRequest, http_request: Request) -> ToyBundle:
+    """Toy-scale forward pass of a Hugging Face model's blocks.
+
+    Reads the same metadata files as /api/analyze (config.json and the
+    safetensors index, never weights) and runs one scaled-down block per
+    transformer group with seeded random weights.
+    """
+
+    if not request.model_id:
+        raise HTTPException(status_code=400, detail="Provide a Hugging Face model id.")
+    if settings.HF_TOKEN:
+        require_session(http_request)
+    model_id = _normalize_model_id(request.model_id)
+    try:
+        bundle = fetch_hf_metadata(model_id)
+    except ModelAtlasError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    arch = Arch.from_config(bundle.config, bundle.index)
+    if arch.D <= 0 or arch.L <= 0 or arch.H <= 0:
+        raise HTTPException(
+            status_code=422,
+            detail="config.json does not describe a transformer language model, so there is no block to run.",
+        )
+    return build_bundle(arch, model_id)
 
 
 @app.post("/api/analyze", response_model=ArchitectureSpec)

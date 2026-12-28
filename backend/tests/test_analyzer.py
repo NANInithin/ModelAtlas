@@ -150,6 +150,94 @@ def test_formatting_helpers():
 
 
 # ---------------------------------------------------------------------------
+# weight matrices (exact shapes for the 3D view)
+# ---------------------------------------------------------------------------
+
+
+def _stored(weights) -> int:
+    return sum(w.params * w.count for w in weights if w.stored)
+
+
+def _read(weights) -> int:
+    return sum(w.params * w.active_count for w in weights if w.stored)
+
+
+def _by_key(group):
+    return {w.key: w for w in group.weights}
+
+
+def test_dense_block_weights_match_the_parameter_count(tiny_config):
+    group = analyze(tiny_config).layer_groups[1]
+    assert [w.key for w in group.weights] == [
+        "attn_norm", "q_proj", "k_proj", "v_proj", "o_proj", "ffn_norm", "gate_proj", "up_proj", "down_proj",
+    ]
+    by = _by_key(group)
+    assert (by["q_proj"].rows, by["q_proj"].cols) == (8, 8)  # [hidden, heads x head_dim]
+    assert (by["k_proj"].rows, by["k_proj"].cols) == (8, 4)
+    assert (by["down_proj"].rows, by["down_proj"].cols) == (16, 8)
+    assert by["attn_norm"].role == "norm" and by["attn_norm"].bytes == 16  # 8 params x 2 bytes
+    assert _stored(group.weights) == 592 == group.param_count // group.repeat
+    assert _read(group.weights) == 592
+
+
+def test_moe_weights_count_every_expert_but_read_only_the_top_k(tiny_config):
+    cfg = dict(tiny_config, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16, decoder_sparse_step=1)
+    group = analyze(cfg).layer_groups[1]
+    by = _by_key(group)
+    assert (by["router"].rows, by["router"].cols) == (8, 4)
+    expert = by["expert_gate_proj"]
+    assert (expert.rows, expert.cols, expert.count, expert.active_count) == (8, 16, 4, 2)
+    assert expert.bytes == 4 * 128 * 2 and expert.active_bytes == 2 * 128 * 2
+    assert _stored(group.weights) == 1776 == group.param_count // group.repeat
+    assert _read(group.weights) == 1008 == group.active_param_count // group.repeat
+
+
+def test_mla_and_tied_head_weights(tiny_config):
+    cfg = dict(
+        tiny_config,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        kv_lora_rank=4,
+        q_lora_rank=3,
+        qk_nope_head_dim=2,
+        qk_rope_head_dim=1,
+        v_head_dim=2,
+    )
+    spec = analyze(cfg)
+    group = spec.layer_groups[1]
+    by = _by_key(group)
+    assert (by["kv_down"].rows, by["kv_down"].cols) == (8, 5)  # latent + rope dims: what is cached
+    assert (by["kv_up"].rows, by["kv_up"].cols) == (4, 8)  # 2 heads x (2 nope + 2 value dims)
+    assert (by["o_proj"].rows, by["o_proj"].cols) == (4, 8)
+    assert _stored(group.weights) == group.param_count == 553
+    tied = analyze(dict(tiny_config, tie_word_embeddings=True))
+    head = _by_key(tied.layer_groups[-1])
+    assert head["lm_head"].stored is False and head["lm_head"].bytes == 0
+    assert head["lm_head"].params == 800
+    assert _stored(tied.layer_groups[-1].weights) == tied.layer_groups[-1].param_count == 8
+
+
+def test_vision_weights_match_the_generic_vit_formula(tiny_config):
+    cfg = dict(
+        tiny_config,
+        vision_config={
+            "hidden_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "intermediate_size": 128,
+            "image_size": 56,
+            "patch_size": 14,
+        },
+    )
+    vision = next(g for g in analyze(cfg).layer_groups if g.block_type == "vision_encoder")
+    by = _by_key(vision)
+    assert (by["vision_q_proj"].rows, by["vision_q_proj"].cols, by["vision_q_proj"].count) == (64, 64, 2)
+    assert (by["patch_embed"].rows, by["patch_embed"].cols) == (14 * 14 * 3, 64)
+    assert _stored(vision.weights) == vision.param_count == 104448
+
+
+# ---------------------------------------------------------------------------
 # real public MoE models (metadata only, no weights)
 # ---------------------------------------------------------------------------
 
