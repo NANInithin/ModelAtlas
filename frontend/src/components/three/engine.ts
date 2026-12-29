@@ -71,6 +71,8 @@ export interface SceneContent {
   pickables?: THREE.Object3D[];
   /** World-space bounds used to frame the camera (computed from the root when absent). */
   bounds?: THREE.Box3;
+  /** World-space height the ground grid is drawn at (the bottom of the bounds when absent). */
+  ground?: number;
   /** Direction the camera looks from when framing (defaults to a three-quarter view). */
   view?: THREE.Vector3;
 }
@@ -229,7 +231,7 @@ export class SceneEngine {
       const size = bounds.getSize(new THREE.Vector3());
       const centre = bounds.getCenter(new THREE.Vector3());
       const span = Math.max(size.x, size.z) * 2.4;
-      this.grid.position.set(centre.x, bounds.min.y - 0.01, centre.z);
+      this.grid.position.set(centre.x, content.ground ?? bounds.min.y - 0.01, centre.z);
       this.grid.scale.set(span, 1, span);
       this.grid.visible = true;
       if (options.fit !== false) this.frame(bounds);
