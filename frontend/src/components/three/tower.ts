@@ -99,6 +99,9 @@ export interface TowerOptions {
   onJourneyY?: (y: number) => void;
 }
 
+/** Which floors a token's journey presents: every floor, or the first of every kind of layer. */
+export type JourneyStops = 'every' | 'kinds';
+
 export interface TowerModel {
   content: SceneContent;
   floors: TowerFloor[];
@@ -107,8 +110,12 @@ export interface TowerModel {
   setSelected(selection: Selection | null): void;
   setHovered(layerIndex: number | null): void;
   setContextTokens(tokens: number): void;
-  /** Send one token up the residual stream; onLayer fires as it enters each floor. */
-  playJourney(onLayer: (layer: number | null) => void): void;
+  /**
+   * Send one token up the residual stream; onLayer fires as it enters each
+   * floor it presents.  With 'kinds' it presents the first layer of every
+   * kind of layer and runs over the rest.
+   */
+  playJourney(onLayer: (layer: number | null) => void, stops?: JourneyStops): void;
   stopJourney(): void;
 }
 
@@ -122,6 +129,26 @@ const MIN_BAND = 0.15;
 /** Dashes of a sparse layer's reach line, and the narrowest a window's line may be drawn. */
 const DASHES = 5;
 const MIN_WINDOW = 0.1;
+/** Seconds a token waits on a layer it presents, and at the two ends of the tower. */
+const JOURNEY_DWELL = 1.6;
+const JOURNEY_START = 0.6;
+const JOURNEY_END = 0.5;
+
+/** One leg of a journey that stops: the run to a floor, then the wait on it. */
+interface JourneyLeg {
+  /** Where the run starts and ends, in floors from the bottom (a whole number is a floor's lower edge). */
+  from: number;
+  to: number;
+  /** Seconds the run takes, and seconds the token then waits. */
+  seconds: number;
+  dwell: number;
+  /** Floor the token presents when it arrives, if it presents one. */
+  stop: number | null;
+}
+
+type Journey =
+  | { kind: 'every'; progress: number; last: number; onLayer: (layer: number | null) => void }
+  | { kind: 'stops'; legs: JourneyLeg[]; leg: number; time: number; arrived: boolean; last: number; onLayer: (layer: number | null) => void };
 
 /** Parameters of one layer in its two sub-layers, and the ones a token reads in each. */
 export function floorBreakdown(group: LayerGroup): { attention: number; attentionActive: number; ffn: number; ffnActive: number } {
@@ -571,8 +598,41 @@ export function buildTower(layout: TowerLayout, options: TowerOptions): TowerMod
   });
 
   // --- journey: one token up the residual stream -------------------------
-  let journey: { progress: number; last: number; onLayer: (layer: number | null) => void } | null = null;
+  let journey: Journey | null = null;
   const duration = Math.min(10, Math.max(4, layout.floors.length * 0.12));
+  /** Put the token at a height given in floors from the bottom; returns the floor it is in. */
+  const place = (p: number): number => {
+    const at = Math.min(Math.max(p, 0), layout.floors.length - 0.001);
+    const index = Math.floor(at);
+    const floor = layout.floors[index];
+    const y = floor.y - floor.thickness / 2 + (at - index) * floor.thickness;
+    packet.position.set(offsetX, y, 0);
+    packet.visible = true;
+    options.onJourneyY?.(y);
+    return index;
+  };
+  /**
+   * The legs of a journey that presents the first layer of every kind of
+   * layer: a run to it, a wait on it, and a quick run over the layers of the
+   * same kind.  A model of a hundred identical layers is presented once.
+   */
+  const stopLegs = (): JourneyLeg[] => {
+    const run = (distance: number): number => Math.min(0.8, 0.35 + 0.012 * distance);
+    // The token waits at the embedding before it sets off, so a recording opens on the whole tower.
+    const legs: JourneyLeg[] = [{ from: 0, to: 0, seconds: 0, dwell: JOURNEY_START, stop: null }];
+    const seen = new Set<string>();
+    let from = 0;
+    layout.floors.forEach((floor, index) => {
+      if (seen.has(floor.groupId)) return;
+      seen.add(floor.groupId);
+      const to = index + 0.5;
+      legs.push({ from, to, seconds: run(to - from), dwell: JOURNEY_DWELL, stop: index });
+      from = to;
+    });
+    const top = layout.floors.length - 0.001;
+    legs.push({ from, to: top, seconds: run(top - from), dwell: JOURNEY_END, stop: null });
+    return legs;
+  };
   const stopJourney = (): void => {
     if (!journey) return;
     journey.onLayer(null);
@@ -580,23 +640,49 @@ export function buildTower(layout: TowerLayout, options: TowerOptions): TowerMod
     packet.visible = false;
     paintFloors();
   };
-  const tickFn: Tick = (_time, dt) => {
-    if (!journey) return;
-    journey.progress += (dt * layout.floors.length) / duration;
-    const p = Math.min(journey.progress, layout.floors.length - 0.001);
-    const index = Math.floor(p);
-    const floor = layout.floors[index];
-    const y = floor.y - floor.thickness / 2 + (p - index) * floor.thickness;
-    packet.position.set(offsetX, y, 0);
-    packet.visible = true;
-    options.onJourneyY?.(y);
-    if (index !== journey.last) {
-      journey.last = index;
-      journey.onLayer(index);
+  const tickStops = (state: Extract<Journey, { kind: 'stops' }>, dt: number): void => {
+    state.time += dt;
+    for (;;) {
+      const leg = state.legs[state.leg];
+      if (!leg) {
+        stopJourney();
+        return;
+      }
+      if (!state.arrived && state.time >= leg.seconds) {
+        state.arrived = true;
+        if (leg.stop !== null) state.onLayer(layout.floors[leg.stop].layerIndex);
+      }
+      if (state.time < leg.seconds + leg.dwell) break;
+      state.time -= leg.seconds + leg.dwell;
+      state.arrived = false;
+      state.leg += 1;
+    }
+    const leg = state.legs[state.leg];
+    const run = leg.seconds > 0 ? Math.min(1, state.time / leg.seconds) : 1;
+    const eased = run * run * (3 - 2 * run);
+    const index = place(leg.from + (leg.to - leg.from) * eased);
+    if (index !== state.last) {
+      state.last = index;
       hoveredIndex = index;
       paintFloors();
     }
-    if (journey.progress >= layout.floors.length) stopJourney();
+  };
+  const tickFn: Tick = (_time, dt) => {
+    const state = journey;
+    if (!state) return;
+    if (state.kind === 'stops') {
+      tickStops(state, dt);
+      return;
+    }
+    state.progress += (dt * layout.floors.length) / duration;
+    const index = place(state.progress);
+    if (index !== state.last) {
+      state.last = index;
+      state.onLayer(layout.floors[index].layerIndex);
+      hoveredIndex = index;
+      paintFloors();
+    }
+    if (state.progress >= layout.floors.length) stopJourney();
   };
 
   const floorIndexOf = (selection: Selection | null): number | null => {
@@ -631,7 +717,7 @@ export function buildTower(layout: TowerLayout, options: TowerOptions): TowerMod
       paintFloors();
     },
     setContextTokens,
-    playJourney(onLayer) {
+    playJourney(onLayer, stops = 'every') {
       stopJourney();
       const last = layout.floors[layout.floors.length - 1];
       if (!last) {
@@ -644,7 +730,10 @@ export function buildTower(layout: TowerLayout, options: TowerOptions): TowerMod
         onLayer(null);
         return;
       }
-      journey = { progress: 0, last: -1, onLayer };
+      journey =
+        stops === 'kinds'
+          ? { kind: 'stops', legs: stopLegs(), leg: 0, time: 0, arrived: false, last: -1, onLayer }
+          : { kind: 'every', progress: 0, last: -1, onLayer };
     },
     stopJourney,
   };
@@ -675,7 +764,7 @@ export function mergeTowers(first: TowerModel, second: TowerModel): TowerModel {
       first.setContextTokens(tokens);
       second.setContextTokens(tokens);
     },
-    playJourney: (onLayer) => first.playJourney(onLayer),
+    playJourney: (onLayer, stops) => first.playJourney(onLayer, stops),
     stopJourney: () => {
       first.stopJourney();
       second.stopJourney();

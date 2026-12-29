@@ -793,6 +793,7 @@ export default function SceneView({
     if (!recording || recording.phase !== 'tower' || level !== 'tower' || macro !== 'tower') return;
     const model = towerRef.current;
     if (!model) return;
+    // Every kind of layer is presented once: the rest of its kind is run over.
     model.playJourney((layer) => {
       if (layer === null) {
         if (recordingRef.current) finishRecording(true);
@@ -801,7 +802,7 @@ export default function SceneView({
       }
       const owner = groupForLayer(spec.layer_groups, layer);
       if (owner) onChangeSelection({ groupId: owner.id, layerIndex: layer });
-    });
+    }, 'kinds');
     setJourney(true);
     return () => model.stopJourney();
   }, [recording, level, macro, spec, onChangeSelection, finishRecording]);
@@ -1166,7 +1167,7 @@ export default function SceneView({
                   >
                     <div className="text-xs font-medium text-zinc-200">End to end</div>
                     <div className="text-[11px] leading-snug text-zinc-500">
-                      One token up the tower, through every layer of the model.
+                      One token up the tower: it stops at the first layer of every kind and runs over the rest.
                     </div>
                   </button>
                 </div>
