@@ -25,6 +25,10 @@ export interface FrameLayout {
   /** Size of the frame in CSS pixels; it is drawn at `scale` times this. */
   width: number;
   height: number;
+  /** Height of the title band: taller when the subtitle takes a second line. */
+  header: number;
+  /** The subtitle, wrapped to the width. */
+  subtitle: string[];
   /** Size of the scene inside the frame, in CSS pixels. */
   sceneWidth: number;
   sceneHeight: number;
@@ -41,6 +45,8 @@ export interface Frame {
 
 const PAD = 20;
 const HEADER = 62;
+/** Distance between the subtitle's lines when it wraps. */
+const SUBTITLE_LINE = 16;
 const FOOTER = 34;
 const BAND_PAD = 12;
 const LINE = 19;
@@ -85,7 +91,14 @@ export function planFrame(engine: SceneEngine, details: FrameDetails): FrameLayo
   const context = measureContext;
   if (!context) throw new Error('This browser did not provide a 2D canvas context.');
   const { width, height } = engine.size();
+  // The brand sits at the right of the title band's first line.
+  const textWidth = width - PAD * 2 - 120;
   context.font = '400 12px ' + FONT_SANS;
+  // A long subtitle wraps instead of being cut: it names the architecture.
+  const wrapped = wrap(context, details.subtitle, textWidth);
+  const subtitle = wrapped.slice(0, 2);
+  if (wrapped.length > 2) subtitle[1] = fit(context, wrapped.slice(1).join(' '), textWidth);
+  const header = HEADER + (subtitle.length - 1) * SUBTITLE_LINE;
   const lines = details.lines
     .filter(Boolean)
     .flatMap((line) => wrap(context, line, width - PAD * 2))
@@ -93,7 +106,9 @@ export function planFrame(engine: SceneEngine, details: FrameDetails): FrameLayo
   const band = lines.length ? BAND_PAD * 2 + lines.length * LINE : 0;
   return {
     width,
-    height: HEADER + height + band + FOOTER,
+    height: header + height + band + FOOTER,
+    header,
+    subtitle,
     sceneWidth: width,
     sceneHeight: height,
     scale: Math.min(2, Math.max(1, WIDEST / Math.max(width, 1))),
@@ -108,7 +123,7 @@ export function drawFrame(
   details: FrameDetails,
   layout: FrameLayout,
 ): void {
-  const { width, height, scale, lines } = layout;
+  const { width, height, scale, lines, header, subtitle } = layout;
   context.setTransform(scale, 0, 0, scale, 0, 0);
   context.fillStyle = UI.bg;
   context.fillRect(0, 0, width, height);
@@ -122,14 +137,14 @@ export function drawFrame(
   context.fillText(fit(context, details.title, textWidth), PAD, 24);
   context.font = '400 12px ' + FONT_SANS;
   context.fillStyle = UI.textMuted;
-  context.fillText(fit(context, details.subtitle, textWidth), PAD, 46);
+  subtitle.forEach((line, index) => context.fillText(line, PAD, 46 + index * SUBTITLE_LINE));
   context.font = '700 11px ' + FONT_SANS;
   context.fillStyle = ACCENT_HEX.attention;
   context.textAlign = 'right';
   context.fillText('MODELATLAS', width - PAD, 24);
 
   // The scene, with the labels it shows on screen.
-  engine.drawTo(context, 0, HEADER, layout.sceneWidth, layout.sceneHeight);
+  engine.drawTo(context, 0, header, layout.sceneWidth, layout.sceneHeight);
 
   // What the picture shows.  The lines are wrapped again for the current text
   // (a step's name changes while a recording runs) and cut to the planned band.
@@ -140,7 +155,7 @@ export function drawFrame(
     .filter(Boolean)
     .flatMap((line) => wrap(context, line, width - PAD * 2))
     .slice(0, lines.length);
-  let y = HEADER + layout.sceneHeight + BAND_PAD;
+  let y = header + layout.sceneHeight + BAND_PAD;
   for (const line of wrapped) {
     context.fillText(fit(context, line, width - PAD * 2), PAD, y + LINE / 2);
     y += LINE;
