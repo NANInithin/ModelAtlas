@@ -70,6 +70,7 @@ export function buildLocator(spec: ArchitectureSpec, block: BlockModel, options:
     mirror: true,
     compact: true,
     labelTicks: 8,
+    reach: false,
     tag: MINI_TAG,
     reducedMotion: options.reducedMotion,
   });

@@ -13,6 +13,7 @@ import type { SceneViewProps } from '../contracts';
 import type { ArchitectureSpec, LayerGroup, ToyBundle, WeightMatrix } from '../../types';
 import { loadPreset, loadRegistryEntry, loadToy } from '../../lib/api';
 import { formatBytes, formatParams, groupForLayer, stackLayerCount } from '../../lib/format';
+import { architectureSignature } from '../../lib/signature';
 import { BLOCK_LABEL, accentForBlock } from '../../lib/theme';
 import { buildSteps } from '../inspector/pipeline';
 import { FlowStrip } from '../inspector/FlowStrip';
@@ -32,7 +33,7 @@ import {
   type DtypeKey,
   type SkylineModel,
 } from './skyline';
-import { buildTower, layoutTower, mergeTowers, towerScale, type TowerModel } from './tower';
+import { buildTower, floorSummary, layoutTower, mergeTowers, towerScale, type TowerModel } from './tower';
 
 type Level = 'tower' | 'block' | 'micro';
 type Macro = 'tower' | 'skyline';
@@ -271,7 +272,7 @@ export default function SceneView({
         const owner = other.layer_groups.find((item) => item.id === floor.groupId);
         return {
           title: 'Layer ' + floor.layerIndex,
-          lines: [owner ? BLOCK_LABEL[owner.block_type] : '', owner ? paramsLine(owner) : ''],
+          lines: [owner ? BLOCK_LABEL[owner.block_type] : '', owner ? paramsLine(owner) : '', ...(owner ? floorSummary(owner) : [])],
           hint: data.tag === 'compare' ? undefined : 'Double-click to open the block',
         };
       }
@@ -849,6 +850,10 @@ export default function SceneView({
     );
   }
 
+  // What kind of model this is, named next to the view switch and in every frame.
+  const signature = architectureSignature(spec);
+  const compareSignature = compareSpec ? architectureSignature(compareSpec) : '';
+
   /**
    * What a view shows: the HUD legend, and the text of every PNG and video
    * frame.  `where` is the view itself unless a recording asks about the
@@ -859,9 +864,15 @@ export default function SceneView({
       const perToken = spec.metrics.kv_cache_bytes_per_token;
       return {
         title: 'One floor per layer',
-        subtitle: 'Tower · ' + spec.model_name + (compareSpec ? ' vs ' + compareSpec.model_name : ''),
+        subtitle:
+          'Tower · ' +
+          spec.model_name +
+          (compareSpec ? ' vs ' + compareSpec.model_name : '') +
+          (signature ? ' · ' + signature : '') +
+          (compareSignature ? ' vs ' + compareSignature : ''),
         lines: [
-          "Floor thickness is the layer's parameter count; the cyan column is the KV cache at the chosen context.",
+          "Floor thickness is the layer's parameter count: cyan is attention, violet or green is feed-forward. The bright core is what one token reads, the dim flanks what it skips.",
+          'The thin line under a floor is how far its attention reaches: the whole width for full attention, a short line for a sliding window, dashes for sparse attention, none for linear.',
           'Click a floor to select it, double-click to step inside. Drag to orbit, scroll to zoom.',
           'KV cache: ' +
             formatBytes(perToken) +
@@ -1186,6 +1197,14 @@ export default function SceneView({
             <button type="button" onClick={openBlock} disabled={!group} className={SECONDARY}>
               Open block
             </button>
+          ) : null}
+          {/* what kind of model this is */}
+          {signature ? (
+            <span className="font-mono text-[11px] text-zinc-400">
+              {signature}
+              {compareSignature ? <span className="text-zinc-600">{' vs '}</span> : null}
+              {compareSignature}
+            </span>
           ) : null}
           {group ? (
             <span className="ml-auto flex items-center gap-2 text-[11px] text-zinc-500">

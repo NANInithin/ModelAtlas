@@ -6,15 +6,25 @@
  * Every dimension comes from the spec: the footprint from hidden_size, each
  * floor's thickness from its parameters, the KV column from
  * kv_cache_bytes_per_token.  Nothing here is decorative maths.
+ *
+ * A floor shows what kind of layer it is.  Its two bands are the attention
+ * and feed-forward sub-layers, as tall as their share of the layer's
+ * parameters.  Inside a band, the part one token reads is a bright core and
+ * what it skips are dim flanks: a dense layer is all core, a mixture of
+ * experts is mostly flanks.  A thin line under the floor shows how far its
+ * attention reaches.
  */
 
 import * as THREE from 'three';
-import type { ArchitectureSpec, BlockType } from '../../types';
+import type { ArchitectureSpec, BlockType, LayerGroup } from '../../types';
 import type { Selection } from '../contracts';
 import { formatBytes, formatParams } from '../../lib/format';
-import { BLOCK_LABEL, accentForBlock, type AccentName } from '../../lib/theme';
+import { BLOCK_LABEL, accentForBlock, accentForFFN, type AccentName } from '../../lib/theme';
 import type { LabelItem, SceneContent, Tick } from './engine';
 import { accentColor } from './palette';
+
+/** How far a layer's attention reaches. */
+export type Reach = 'full' | 'window' | 'sparse' | 'none';
 
 export interface TowerFloor {
   groupId: string;
@@ -23,10 +33,17 @@ export interface TowerFloor {
   /** Centre height of the floor. */
   y: number;
   thickness: number;
-  /** Parameters of this one layer, and the ones a token reads. */
-  params: number;
-  active: number;
+  /** Parameters of this one layer in its attention and feed-forward sub-layers, and the ones a token reads in each. */
+  attention: number;
+  attentionActive: number;
+  ffn: number;
+  ffnActive: number;
   accent: AccentName;
+  /** Colour of the feed-forward band: violet for a mixture of experts, emerald for a dense MLP. */
+  ffnAccent: AccentName;
+  reach: Reach;
+  /** Window of a sliding-window layer, in tokens. */
+  windowSize: number | null;
 }
 
 interface Plate {
@@ -75,6 +92,8 @@ export interface TowerOptions {
   labelTicks?: number;
   /** Shorter labels, for a tower that shares the view with another one. */
   compact?: boolean;
+  /** False leaves out the lines that show how far each layer's attention reaches. */
+  reach?: boolean;
   reducedMotion?: boolean;
   /** Called with the token packet's height while a journey plays. */
   onJourneyY?: (y: number) => void;
@@ -98,6 +117,55 @@ const FLOOR_GAP = 0.12;
 const FOOTPRINT_K = 0.1;
 const PLATE_SCALE = 1.3;
 const WHITE = new THREE.Color('#ffffff');
+/** Smallest share of a floor given to its smaller band, so that both stay visible. */
+const MIN_BAND = 0.15;
+/** Dashes of a sparse layer's reach line, and the narrowest a window's line may be drawn. */
+const DASHES = 5;
+const MIN_WINDOW = 0.1;
+
+/** Parameters of one layer in its two sub-layers, and the ones a token reads in each. */
+export function floorBreakdown(group: LayerGroup): { attention: number; attentionActive: number; ffn: number; ffnActive: number } {
+  const sum = (roles: string[], active: boolean): number =>
+    group.weights.reduce((total, weight) => (roles.includes(weight.role) ? total + weight.params * (active ? weight.active_count : weight.count) : total), 0);
+  // The norms of a block sit with its attention.
+  return {
+    attention: sum(['attention', 'norm'], false),
+    attentionActive: sum(['attention', 'norm'], true),
+    ffn: sum(['ffn', 'router'], false),
+    ffnActive: sum(['ffn', 'router'], true),
+  };
+}
+
+function reachOf(group: LayerGroup): { reach: Reach; windowSize: number | null } {
+  switch (group.attention.pattern) {
+    case 'sliding_window':
+      return { reach: 'window', windowSize: group.attention.window_size };
+    case 'sparse':
+      return { reach: 'sparse', windowSize: null };
+    case 'linear':
+    case 'none':
+      return { reach: 'none', windowSize: null };
+    default:
+      return { reach: 'full', windowSize: null };
+  }
+}
+
+/** Tooltip lines on how a layer's parameters split, and how far its attention reaches. */
+export function floorSummary(group: LayerGroup): string[] {
+  const parts = floorBreakdown(group);
+  const total = parts.attention + parts.ffn;
+  if (total <= 0) return [];
+  const percent = (value: number): string => Math.round((100 * value) / total) + '%';
+  const lines = ['Attention ' + percent(parts.attention) + ' · feed-forward ' + percent(parts.ffn) + ' of the layer'];
+  const active = parts.attentionActive + parts.ffnActive;
+  if (active < total) lines.push('One token reads ' + percent(active) + ' of the layer');
+  const { reach, windowSize } = reachOf(group);
+  if (reach === 'window') lines.push('Attention: sliding window' + (windowSize ? ' of ' + windowSize.toLocaleString('en-US') + ' tokens' : ''));
+  else if (reach === 'sparse') lines.push('Attention: sparse, picks its keys per token');
+  else if (reach === 'none') lines.push('Attention: linear, no per-token cache');
+  else lines.push('Attention: the whole context');
+  return lines;
+}
 
 /** Normalisation shared by every tower that is drawn together. */
 export function towerScale(specs: ArchitectureSpec[]): { maxParams: number } {
@@ -121,25 +189,33 @@ export function layoutTower(spec: ArchitectureSpec, scale: { maxParams: number }
   );
 
   const floors: TowerFloor[] = [];
-  let y = PLINTH + FLOOR_GAP;
   for (const group of groups) {
     if (!group.layer_indices.length) continue;
     const params = group.repeat > 0 ? group.param_count / group.repeat : 0;
-    const active = group.repeat > 0 ? group.active_param_count / group.repeat : 0;
     const thickness = 0.18 + 0.42 * Math.sqrt(params / scale.maxParams);
-    for (const layerIndex of [...group.layer_indices].sort((a, b) => a - b)) {
+    const { reach, windowSize } = reachOf(group);
+    for (const layerIndex of group.layer_indices) {
       floors.push({
         groupId: group.id,
         blockType: group.block_type,
         layerIndex,
-        y: y + thickness / 2,
+        y: 0,
         thickness,
-        params,
-        active,
+        ...floorBreakdown(group),
         accent: accentForBlock(group.block_type),
+        ffnAccent: accentForFFN(group.ffn.type),
+        reach,
+        windowSize,
       });
-      y += thickness + FLOOR_GAP;
     }
+  }
+  // Floors stand in layer order: a model's kinds of layer can interleave (it
+  // may alternate two of them), and a floor is a layer, not a group.
+  floors.sort((a, b) => a.layerIndex - b.layerIndex);
+  let y = PLINTH + FLOOR_GAP;
+  for (const floor of floors) {
+    floor.y = y + floor.thickness / 2;
+    y += floor.thickness + FLOOR_GAP;
   }
   const stackTop = y - FLOOR_GAP;
 
@@ -184,6 +260,59 @@ export function layoutTower(spec: ArchitectureSpec, scale: { maxParams: number }
   };
 }
 
+/** One box of a floor: a band, or the core or a flank of a band. */
+interface FloorBox {
+  /** Index of the floor in the layout. */
+  floor: number;
+  /** Centre along x, relative to the tower's axis. */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  accent: AccentName;
+  /** True for the part of the band one token reads. */
+  read: boolean;
+}
+
+/**
+ * The boxes of every floor: an attention band below a feed-forward band, and
+ * inside each band a core as wide as the square root of the share one token
+ * reads, flanked by what it skips.  The area of the core is that share.
+ */
+function floorBoxes(layout: TowerLayout): FloorBox[] {
+  const f = layout.footprint;
+  const boxes: FloorBox[] = [];
+  layout.floors.forEach((floor, index) => {
+    const total = floor.attention + floor.ffn;
+    const bottom = floor.y - floor.thickness / 2;
+    if (total <= 0) {
+      // No breakdown of the weights: one box in the block's colour.
+      boxes.push({ floor: index, x: 0, y: floor.y, w: f, h: floor.thickness, accent: floor.accent, read: true });
+      return;
+    }
+    const both = floor.attention > 0 && floor.ffn > 0;
+    const share = both ? Math.min(1 - MIN_BAND, Math.max(MIN_BAND, floor.attention / total)) : floor.attention > 0 ? 1 : 0;
+    const bands: [number, number, number, number, AccentName][] = [
+      [bottom, floor.thickness * share, floor.attention, floor.attentionActive, 'attention'],
+      [bottom + floor.thickness * share, floor.thickness * (1 - share), floor.ffn, floor.ffnActive, floor.ffnAccent],
+    ];
+    for (const [y0, h, params, active, accent] of bands) {
+      if (params <= 0) continue;
+      const y = y0 + h / 2;
+      const core = f * Math.sqrt(Math.min(1, active / params));
+      if (core >= f - 1e-6) {
+        boxes.push({ floor: index, x: 0, y, w: f, h, accent, read: true });
+        continue;
+      }
+      const flank = (f - core) / 2;
+      boxes.push({ floor: index, x: 0, y, w: core, h, accent, read: true });
+      boxes.push({ floor: index, x: -(f + core) / 4, y, w: flank, h, accent, read: false });
+      boxes.push({ floor: index, x: (f + core) / 4, y, w: flank, h, accent, read: false });
+    }
+  });
+  return boxes;
+}
+
 export function buildTower(layout: TowerLayout, options: TowerOptions): TowerModel {
   const offsetX = options.offsetX ?? 0;
   const root = new THREE.Group();
@@ -210,9 +339,10 @@ export function buildTower(layout: TowerLayout, options: TowerOptions): TowerMod
     transparent: true,
     opacity: 0.9,
   });
-  const floors = new THREE.InstancedMesh(box, floorMaterial, layout.floors.length);
-  layout.floors.forEach((floor, index) => {
-    matrix.compose(position.set(offsetX, floor.y, 0), quaternion, size.set(f, floor.thickness, f));
+  const parts = floorBoxes(layout);
+  const floors = new THREE.InstancedMesh(box, floorMaterial, parts.length);
+  parts.forEach((part, index) => {
+    matrix.compose(position.set(offsetX + part.x, part.y, 0), quaternion, size.set(part.w, part.h, f));
     floors.setMatrixAt(index, matrix);
   });
   floors.instanceMatrix.needsUpdate = true;
@@ -221,7 +351,8 @@ export function buildTower(layout: TowerLayout, options: TowerOptions): TowerMod
   floors.userData.pick = {
     kind: 'layer',
     tag: options.tag ?? null,
-    layers: layout.floors.map((floor) => ({ groupId: floor.groupId, layerIndex: floor.layerIndex })),
+    // One entry per box, so that a hit on any part of a floor names its layer.
+    layers: parts.map((part) => ({ groupId: layout.floors[part.floor].groupId, layerIndex: layout.floors[part.floor].layerIndex })),
   };
   root.add(floors);
   pickables.push(floors);
@@ -230,14 +361,54 @@ export function buildTower(layout: TowerLayout, options: TowerOptions): TowerMod
   let selectedIndex: number | null = null;
   let hoveredIndex: number | null = null;
   const paintFloors = (): void => {
-    layout.floors.forEach((floor, index) => {
-      base.copy(accentColor(floor.accent)).multiplyScalar(0.62);
-      if (index === selectedIndex) base.lerp(WHITE, 0.4);
-      else if (index === hoveredIndex) base.lerp(WHITE, 0.18);
+    parts.forEach((part, index) => {
+      base.copy(accentColor(part.accent)).multiplyScalar(part.read ? 0.62 : 0.2);
+      if (part.floor === selectedIndex) base.lerp(WHITE, part.read ? 0.4 : 0.25);
+      else if (part.floor === hoveredIndex) base.lerp(WHITE, part.read ? 0.18 : 0.1);
       floors.setColorAt(index, base);
     });
     if (floors.instanceColor) floors.instanceColor.needsUpdate = true;
   };
+
+  // --- how far each layer's attention reaches -----------------------------
+  // A line under the floor, along its front edge: the whole width for full
+  // attention, a line as wide as the window's share of the context for a
+  // sliding window, dashes for sparse attention, and nothing for linear
+  // attention, which keeps no per-token cache.
+  if (options.reach !== false) {
+    const lines = new THREE.InstancedMesh(box, new THREE.MeshBasicMaterial({ color: 0xe4e4e7 }), layout.floors.length * DASHES);
+    const dash = f / (2 * DASHES - 1);
+    // The tower is drawn as tall as the view is, so a fraction of its height
+    // keeps the line about a pixel tall however many floors share that height.
+    const lineHeight = Math.max(0.03, layout.height / 260);
+    layout.floors.forEach((floor, index) => {
+      // Hanging from the floor's bottom edge, so that it never covers the attention band.
+      const y = floor.y - floor.thickness / 2 - lineHeight / 2;
+      // One line for full attention or a window; a dash per instance for sparse attention.
+      const solid =
+        floor.reach === 'full'
+          ? f
+          : floor.reach === 'window'
+            ? Math.min(f, Math.max(f * MIN_WINDOW, (f * (floor.windowSize ?? 0)) / layout.maxContext))
+            : 0;
+      for (let i = 0; i < DASHES; i += 1) {
+        let x = 0;
+        let w = 0;
+        if (floor.reach === 'sparse') {
+          w = dash;
+          x = -f / 2 + (2 * i + 0.5) * dash;
+        } else if (i === 0) {
+          w = solid;
+        }
+        matrix.compose(position.set(offsetX + x, y, f / 2 + 0.02), quaternion, size.set(w, lineHeight, 0.03));
+        lines.setMatrixAt(index * DASHES + i, matrix);
+      }
+    });
+    lines.instanceMatrix.needsUpdate = true;
+    lines.computeBoundingBox();
+    lines.computeBoundingSphere();
+    root.add(lines);
+  }
 
   // --- embedding plinth and LM-head cap ---------------------------------
   const addPlate = (plate: Plate, accent: AccentName, groupId: string): void => {
@@ -362,21 +533,34 @@ export function buildTower(layout: TowerLayout, options: TowerOptions): TowerMod
   });
   const tick = Math.max(1, Math.ceil(layout.floors.length / (options.labelTicks ?? 12)));
   // Each group is named on its middle floor, clear of the title above and the
-  // plinth below; that floor carries no layer number.
+  // plinth below; that floor carries no layer number.  Groups whose floors
+  // interleave have no middle of their own: they are named around the tower's
+  // instead, far enough apart to stay readable (the tower is drawn as tall as
+  // the view is, so a share of its height is a share of the view).
   const spans = new Map<string, number[]>();
   layout.floors.forEach((floor, index) => {
     const span = spans.get(floor.groupId) ?? [];
     span.push(index);
     spans.set(floor.groupId, span);
   });
+  const nameOf = (floor: TowerFloor, count: number): string => (compact ? BLOCK_LABEL[floor.blockType].split(' ')[0] : BLOCK_LABEL[floor.blockType]) + ' ×' + count;
+  const interleaved = [...spans.values()].filter((span) => span[span.length - 1] - span[0] + 1 !== span.length);
+  interleaved.forEach((span, order) => {
+    const floor = layout.floors[span[0]];
+    labels.push({
+      text: nameOf(floor, span.length),
+      position: new THREE.Vector3(offsetX, layout.height * (0.5 + (order - (interleaved.length - 1) / 2) * 0.12), half + 0.4),
+      color: '#' + accentColor(floor.accent).getHexString(),
+    });
+  });
   const named = new Set<number>();
   for (const span of spans.values()) {
+    if (span[span.length - 1] - span[0] + 1 !== span.length) continue;
     const index = span[Math.floor(span.length / 2)];
     const floor = layout.floors[index];
     named.add(index);
-    const block = BLOCK_LABEL[floor.blockType];
     labels.push({
-      text: (compact ? block.split(' ')[0] : block) + ' ×' + span.length,
+      text: nameOf(floor, span.length),
       position: new THREE.Vector3(offsetX, floor.y, half + 0.4),
       color: '#' + accentColor(floor.accent).getHexString(),
     });
