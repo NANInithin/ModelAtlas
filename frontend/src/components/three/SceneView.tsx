@@ -21,6 +21,7 @@ import { Badge, FullScreenButton } from '../ui';
 import { SceneEngine, type Pick } from './engine';
 import { composeFrame, download, drawFrame, recordCanvas, recordingSupported, type Frame, type Recording } from './capture';
 import { buildBlock, slabTooltip, type BlockModel } from './block';
+import { buildLocator, MINI_TAG, type LocatorModel } from './locator';
 import { buildMicro, cellTooltip, type MicroModel } from './micro';
 import {
   DTYPE_LABEL,
@@ -159,6 +160,8 @@ export default function SceneView({
   const towerRef = useRef<TowerModel | null>(null);
   const skylineRef = useRef<SkylineModel | null>(null);
   const blockRef = useRef<BlockModel | null>(null);
+  /** The block with the tower beside it: which floor the block belongs to. */
+  const locatorRef = useRef<LocatorModel | null>(null);
   const microRef = useRef<MicroModel | null>(null);
   const pointerRef = useRef({ x: 0, y: 0 });
   const hoverKeyRef = useRef('');
@@ -217,6 +220,13 @@ export default function SceneView({
   useEffect(() => {
     if (level !== 'tower' && !group) setLevel('tower');
   }, [level, group]);
+
+  // A new view starts without a hover: the tooltip of the previous one no
+  // longer describes what is under the pointer.
+  useEffect(() => {
+    hoverKeyRef.current = '';
+    setHover(null);
+  }, [level, macro, group?.id]);
 
   useEffect(() => {
     if (!compareId) {
@@ -300,6 +310,40 @@ export default function SceneView({
       };
     }
     if (level === 'block') {
+      if (data.tag === MINI_TAG) {
+        if (data.kind === 'layer') {
+          const floor = pick.instanceId !== null ? (data.layers as LayerPick[])[pick.instanceId] : undefined;
+          const owner = floor ? spec.layer_groups.find((item) => item.id === floor.groupId) : undefined;
+          if (!floor || !owner) return null;
+          const current = selection?.groupId === floor.groupId && selection?.layerIndex === floor.layerIndex;
+          return {
+            title: 'Layer ' + floor.layerIndex,
+            lines: [BLOCK_LABEL[owner.block_type], paramsLine(owner)],
+            hint: current ? 'The block on the right is this layer' : 'Click to open this layer',
+          };
+        }
+        if (data.kind === 'group') {
+          const owner = spec.layer_groups.find((item) => item.id === data.groupId);
+          if (!owner) return null;
+          const current = selection?.groupId === owner.id;
+          return {
+            title: owner.name,
+            lines: [BLOCK_LABEL[owner.block_type], paramsLine(owner)],
+            hint: current ? 'The block on the right is this group' : 'Click to open this group',
+          };
+        }
+        if (data.kind === 'kv') {
+          const perToken = spec.metrics.kv_cache_bytes_per_token;
+          return {
+            title: 'KV cache',
+            lines: [
+              formatBytes(perToken) + ' per token',
+              formatBytes(perToken * contextTokens) + ' at ' + contextTokens.toLocaleString('en-US') + ' tokens',
+            ],
+          };
+        }
+        return null;
+      }
       if (data.kind === 'token' && typeof data.token === 'number') {
         return {
           title: 'Token t' + data.token,
@@ -364,6 +408,15 @@ export default function SceneView({
       return;
     }
     if (level === 'block') {
+      if (data.tag === MINI_TAG) {
+        // Another part of the small tower: open its block.
+        const floor = data.kind === 'layer' && pick.instanceId !== null ? (data.layers as LayerPick[])[pick.instanceId] : undefined;
+        if (floor && spec.layer_groups.some((item) => item.id === floor.groupId)) onChangeSelection(floor);
+        else if (data.kind === 'group' && typeof data.groupId === 'string' && spec.layer_groups.some((item) => item.id === data.groupId)) {
+          onChangeSelection({ groupId: data.groupId, layerIndex: null });
+        }
+        return;
+      }
       if (data.kind === 'token' && typeof data.token === 'number') {
         setToken(data.token);
       } else if (data.kind === 'slab' && typeof data.key === 'string') {
@@ -405,7 +458,10 @@ export default function SceneView({
       const floor = data.kind === 'layer' && data.tag !== 'compare' && pick && pick.instanceId !== null ? data.layers?.[pick.instanceId] : undefined;
       towerRef.current?.setHovered(floor ? floor.layerIndex : null);
     } else if (level === 'block') {
-      blockRef.current?.setHovered(data.kind === 'slab' && typeof data.key === 'string' ? data.key : null);
+      const mini = data.tag === MINI_TAG;
+      const floor = mini && data.kind === 'layer' && pick && pick.instanceId !== null ? data.layers?.[pick.instanceId] : undefined;
+      locatorRef.current?.setHovered(floor ? floor.layerIndex : null);
+      blockRef.current?.setHovered(!mini && data.kind === 'slab' && typeof data.key === 'string' ? data.key : null);
     } else if (level === 'micro') {
       microRef.current?.setHovered(pick);
     }
@@ -509,10 +565,12 @@ export default function SceneView({
   useEffect(() => {
     towerRef.current?.setSelected(selection);
     skylineRef.current?.setSelected(selection);
+    locatorRef.current?.setSelected(selection);
   }, [selection, level, macro, spec, compareSpec, dtype]);
 
   useEffect(() => {
     towerRef.current?.setContextTokens(contextTokens);
+    locatorRef.current?.setContextTokens(contextTokens);
   }, [contextTokens, level, macro, spec, compareSpec]);
 
   useEffect(() => {
@@ -520,11 +578,19 @@ export default function SceneView({
     if (!engine || level !== 'block' || !group) return;
     const model = buildBlock({ group, trace, state: { token, head, step: step?.id ?? '' } });
     blockRef.current = model;
-    engine.setContent(model.content, { insets: INSETS });
+    // The whole tower stands to the left of the block, with the layer's floor picked out.
+    const locator = buildLocator(spec, model, {
+      selection,
+      contextTokens,
+      reducedMotion: engine.reducedMotion && !animate,
+    });
+    locatorRef.current = locator;
+    engine.setContent(locator.content, { insets: INSETS });
     return () => {
       blockRef.current = null;
+      locatorRef.current = null;
     };
-  }, [level, group, trace]);
+  }, [level, group, trace, spec]);
 
   useEffect(() => {
     blockRef.current?.setState({ token, head, step: step?.id ?? '' });
@@ -846,6 +912,7 @@ export default function SceneView({
               ? trace.scale_note
               : 'No toy forward pass for this model (paper-only models and an offline backend have none): geometry only.',
           trace?.planted_note ?? '',
+          'The tower on the left marks the floor this block belongs to; click another floor to open that layer.',
           trace
             ? "A slab's side is log₁₀ of its parameters; bright rows are the token's strongest inputs."
             : "A slab's side is log₁₀ of its parameters.",
