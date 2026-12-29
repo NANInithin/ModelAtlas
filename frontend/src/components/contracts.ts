@@ -1,5 +1,5 @@
 import type { ArchitectureSpec } from '../types';
-import type { PresetEntry } from '../lib/api';
+import type { PresetEntry, RegistryEntry } from '../lib/api';
 
 /** What the user is currently looking at: a group and, optionally, one layer of it. */
 export interface Selection {
@@ -16,6 +16,10 @@ export interface MacroMindmapProps {
   onSelect: (selection: Selection) => void;
   /** "Inspect forward pass" requested: App switches to Mode 2 for this selection. */
   onInspect: (selection: Selection) => void;
+  /** True while the view is shown full screen: the atlas is fitted to the new size. */
+  fullscreen?: boolean;
+  /** Show the view full screen: the button in its top-right corner. */
+  onFullscreen?: () => void;
 }
 
 /** Mode 2 - animated forward-pass inspector. */
@@ -26,6 +30,10 @@ export interface LayerInspectorProps {
   onChangeSelection: (selection: Selection) => void;
   /** Open the detail drawer for the current selection. */
   onOpenDetails: (selection: Selection) => void;
+  /** True while the view is shown full screen. */
+  fullscreen?: boolean;
+  /** Show the view full screen: the button in its top-right corner. */
+  onFullscreen?: () => void;
 }
 
 /** Side panel with math, activation curve and tensor shapes. */
@@ -41,6 +49,10 @@ export interface LayerDetailDrawerProps {
 /** Mode 3 - dark-mode infographic poster with PNG / SVG export. */
 export interface InfographicPosterProps {
   spec: ArchitectureSpec;
+  /** True while the view is shown full screen. */
+  fullscreen?: boolean;
+  /** Show the view full screen: the button in its top-right corner. */
+  onFullscreen?: () => void;
 }
 
 /** Mode 4 - the architecture in 3D: tower, block interior, dot product. */
@@ -55,4 +67,10 @@ export interface SceneViewProps {
   onInspect: (selection: Selection) => void;
   presets: PresetEntry[];
   activePreset: string | null;
+  /** The signed-in account's saved models: they can be compared with as well. */
+  registry: RegistryEntry[];
+  /** True while the view is shown full screen. */
+  fullscreen?: boolean;
+  /** Show the view full screen: the button in its top-right corner. */
+  onFullscreen?: () => void;
 }

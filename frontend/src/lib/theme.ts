@@ -50,6 +50,10 @@ export function accentAlpha(accent: AccentName, alpha: number): string {
   return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + alpha + ')';
 }
 
+/** Font stacks of the app (index.css), for text drawn on a canvas. */
+export const FONT_SANS = "Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif";
+export const FONT_MONO = "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+
 export const UI = {
   bg: '#09090b',
   panel: '#0e0e11',

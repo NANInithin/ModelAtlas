@@ -25,6 +25,7 @@ import { buildGraph } from './mindmap/layout';
 import { LayerMap } from './mindmap/LayerMap';
 import { NODE_TYPES } from './mindmap/nodes';
 import { TooltipLayer, type TipState } from './mindmap/Tooltip';
+import { FullScreenButton } from './ui';
 import type { MindmapNode, TipData } from './mindmap/types';
 import { ACCENT_HEX } from '../lib/theme';
 
@@ -48,7 +49,7 @@ const FLOW_THEME: ThemeVars = {
   '--xy-attribution-background-color': 'transparent',
 };
 
-function MacroMindmapView({ spec, selection, onSelect, onInspect }: MacroMindmapProps) {
+function MacroMindmapView({ spec, selection, onSelect, onInspect, fullscreen, onFullscreen }: MacroMindmapProps) {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set<string>());
   const [nodes, setNodes, onNodesChange] = useNodesState<MindmapNode>([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>([]);
@@ -72,13 +73,13 @@ function MacroMindmapView({ spec, selection, onSelect, onInspect }: MacroMindmap
     setExpanded((current) => (current.size ? new Set<string>() : current));
   }, [spec]);
 
-  // Fit the whole atlas whenever the layout changes.
+  // Fit the whole atlas whenever the layout changes, and to the new size in full screen.
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void fitView({ padding: 0.12, minZoom: 0.15, maxZoom: 1, duration: 220 });
     }, 160);
     return () => window.clearTimeout(timer);
-  }, [spec, expanded, fitView]);
+  }, [spec, expanded, fitView, fullscreen]);
 
   const handleHover = useCallback((data: TipData, rect: DOMRect) => {
     setTip({ tip: data, rect });
@@ -170,7 +171,7 @@ function MacroMindmapView({ spec, selection, onSelect, onInspect }: MacroMindmap
               nodeBorderRadius={2}
               nodeStrokeWidth={0}
               maskColor="rgba(9,9,11,0.72)"
-              style={{ width: 168, height: 112, border: '1px solid #27272a', borderRadius: 8 }}
+              style={{ width: 168, height: 112, marginTop: fullscreen ? 0 : 48, border: '1px solid #27272a', borderRadius: 8 }}
             />
           </ReactFlow>
         </div>
@@ -183,6 +184,9 @@ function MacroMindmapView({ spec, selection, onSelect, onInspect }: MacroMindmap
           onHoverOut={handleHoverOut}
         />
       </MindmapActionsContext.Provider>
+      {onFullscreen && !fullscreen ? (
+        <FullScreenButton onClick={onFullscreen} className="absolute right-3 top-3 z-10 shadow-sm" />
+      ) : null}
       <TooltipLayer state={tip} />
     </div>
   );

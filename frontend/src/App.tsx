@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -13,6 +13,7 @@ import {
   Loader2,
   LogIn,
   LogOut,
+  Minimize2,
   Network,
   Search,
   Sparkles,
@@ -22,14 +23,19 @@ import type { Selection } from './components/contracts';
 import {
   analyze,
   ApiError,
+  deleteRegistryEntry,
   fetchHealth,
   fetchSession,
   listPresets,
+  listRegistry,
   loadPreset,
+  loadRegistryEntry,
   parseQuery,
+  saveToRegistry,
   signOut,
   type Health,
   type PresetEntry,
+  type RegistryEntry,
 } from './lib/api';
 import {
   formatBytes,
@@ -47,7 +53,7 @@ import { LayerInspector } from './components/LayerInspector';
 import { InfographicPoster } from './components/InfographicPoster';
 import { LayerDetailDrawer } from './components/LayerDetailDrawer';
 import { LlmSettings } from './components/LlmSettings';
-import { PresetMenu } from './components/PresetMenu';
+import { RegistryMenu } from './components/RegistryMenu';
 
 type Mode = 'mindmap' | 'inspector' | 'poster' | '3d';
 
@@ -77,10 +83,42 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** The four views, as buttons: in the top bar and in the full screen bar. */
+function ModeSwitcher({ mode, onChange }: { mode: Mode; onChange: (mode: Mode) => void }) {
+  return (
+    <nav className="flex items-center rounded-lg border border-atlas-line bg-atlas-bg p-0.5" aria-label="View mode">
+      {MODES.map((item) => {
+        const Icon = item.icon;
+        const active = mode === item.id;
+        return (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => onChange(item.id)}
+            aria-pressed={active}
+            className={
+              'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ' +
+              (active ? 'bg-zinc-800 text-zinc-100 shadow-sm' : 'text-zinc-500 hover:text-zinc-300')
+            }
+          >
+            <Icon className="h-3.5 w-3.5" />
+            {item.label}
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
+
 export function App() {
   const [spec, setSpec] = useState<ArchitectureSpec | null>(null);
   const [presets, setPresets] = useState<PresetEntry[]>([]);
   const [activePreset, setActivePreset] = useState<string | null>(null);
+  const [registry, setRegistry] = useState<RegistryEntry[]>([]);
+  const [activeEntry, setActiveEntry] = useState<string | null>(null);
+  const [registryBusy, setRegistryBusy] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -144,6 +182,63 @@ export function App() {
     };
   }, [applySpec]);
 
+  // The account's saved models follow whoever is signed in.
+  useEffect(() => {
+    let cancelled = false;
+    if (!email) {
+      setRegistry([]);
+      return;
+    }
+    void listRegistry().then((entries) => {
+      if (!cancelled) setRegistry(entries);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [email]);
+
+  // Full screen preview of the current view: the browser's own full screen
+  // when it grants one, a fixed overlay otherwise.  Esc is handled by the
+  // browser in the first case and by the key handler below in the second.
+  const toggleFullscreen = useCallback(() => {
+    const node = mainRef.current;
+    if (!node) return;
+    if (fullscreen) {
+      setFullscreen(false);
+      if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+      return;
+    }
+    setFullscreen(true);
+    if (!document.fullscreenElement && node.requestFullscreen) {
+      void node.requestFullscreen().catch(() => {});
+    }
+  }, [fullscreen]);
+
+  useEffect(() => {
+    const onChange = () => {
+      if (!document.fullscreenElement) setFullscreen(false);
+    };
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  }, []);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName ?? '';
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || target?.isContentEditable) return;
+      if (event.key === 'f' || event.key === 'F') {
+        if (event.metaKey || event.ctrlKey || event.altKey) return;
+        event.preventDefault();
+        toggleFullscreen();
+      } else if (event.key === 'Escape' && fullscreen && !document.fullscreenElement) {
+        setFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fullscreen, toggleFullscreen]);
+
   const choosePreset = useCallback(
     async (id: string) => {
       setLoading(true);
@@ -151,6 +246,7 @@ export function App() {
       try {
         applySpec(await loadPreset(id));
         setActivePreset(id);
+        setActiveEntry(null);
       } catch (err) {
         setError(message(err));
       } finally {
@@ -159,6 +255,58 @@ export function App() {
     },
     [applySpec],
   );
+
+  const chooseEntry = useCallback(
+    async (id: string) => {
+      setLoading(true);
+      setRegistryBusy(true);
+      setError(null);
+      try {
+        applySpec(await loadRegistryEntry(id));
+        setActiveEntry(id);
+        setActivePreset(null);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) setEmail(null);
+        setError(message(err));
+      } finally {
+        setLoading(false);
+        setRegistryBusy(false);
+      }
+    },
+    [applySpec],
+  );
+
+  const saveCurrent = useCallback(async () => {
+    if (!spec) return;
+    setRegistryBusy(true);
+    setError(null);
+    try {
+      const entry = await saveToRegistry(spec);
+      setRegistry((entries) => [entry, ...entries.filter((item) => item.id !== entry.id)]);
+      setActiveEntry(entry.id);
+      setActivePreset(null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) setEmail(null);
+      setError(message(err));
+    } finally {
+      setRegistryBusy(false);
+    }
+  }, [spec]);
+
+  const removeEntry = useCallback(async (id: string) => {
+    setRegistryBusy(true);
+    setError(null);
+    try {
+      await deleteRegistryEntry(id);
+      setRegistry((entries) => entries.filter((item) => item.id !== id));
+      setActiveEntry((current) => (current === id ? null : current));
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) setEmail(null);
+      setError(message(err));
+    } finally {
+      setRegistryBusy(false);
+    }
+  }, []);
 
   const submit = useCallback(
     async (event?: FormEvent) => {
@@ -178,6 +326,7 @@ export function App() {
         const next = await analyze({ ...request, llm: activeLlm?.config });
         applySpec(next);
         setActivePreset(null);
+        setActiveEntry(null);
         // A narrative was expected but did not come: say so and show the reason.
         if ((activeLlm || (email && health?.llm_configured)) && next.generator !== 'llm') {
           setError(
@@ -227,6 +376,18 @@ export function App() {
     setDrawerOpen(true);
   }, []);
 
+  // The registry entry that holds the model on screen, when it has one.
+  const savedEntry = useMemo(() => {
+    if (!spec) return null;
+    const modelId = spec.source.model_id;
+    const url = spec.source.url;
+    return (
+      registry.find((entry) =>
+        modelId ? entry.model_id === modelId : url !== null && entry.url === url,
+      ) ?? null
+    );
+  }, [registry, spec]);
+
   const metrics = spec?.metrics;
   const narrativeReady = activeLlm !== null || (email !== null && health?.llm_configured === true);
   const statusText = activeLlm
@@ -243,7 +404,10 @@ export function App() {
   return (
     <div className="flex h-full min-h-0 flex-col bg-atlas-bg text-zinc-200">
       {/* top bar: brand, search, mode switcher */}
-      <header className="flex flex-wrap items-center gap-3 border-b border-atlas-line bg-atlas-panel/80 px-4 py-2.5">
+      <header
+        inert={fullscreen}
+        className="flex flex-wrap items-center gap-3 border-b border-atlas-line bg-atlas-panel/80 px-4 py-2.5"
+      >
         <div className="flex items-center gap-2.5">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-cyan-400/20 via-violet-400/20 to-emerald-400/20 ring-1 ring-white/10">
             <Boxes className="h-4 w-4 text-cyan-300" />
@@ -275,32 +439,20 @@ export function App() {
           </button>
         </form>
 
-        <nav className="flex items-center rounded-lg border border-atlas-line bg-atlas-bg p-0.5" aria-label="View mode">
-          {MODES.map((item) => {
-            const Icon = item.icon;
-            const active = mode === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setMode(item.id)}
-                aria-pressed={active}
-                className={
-                  'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition ' +
-                  (active ? 'bg-zinc-800 text-zinc-100 shadow-sm' : 'text-zinc-500 hover:text-zinc-300')
-                }
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
+        <ModeSwitcher mode={mode} onChange={setMode} />
 
-        <PresetMenu
+        <RegistryMenu
           presets={presets}
           activePreset={activePreset}
-          onChoose={(id) => void choosePreset(id)}
+          registry={registry}
+          activeEntry={activeEntry}
+          signedIn={email !== null}
+          saved={savedEntry !== null}
+          busy={registryBusy}
+          onChoosePreset={(id) => void choosePreset(id)}
+          onChooseEntry={(id) => void chooseEntry(id)}
+          onSave={() => void saveCurrent()}
+          onDelete={(id) => void removeEntry(id)}
         />
 
         {email ? (
@@ -357,7 +509,7 @@ export function App() {
 
       {/* model header */}
       {spec && metrics ? (
-        <section className="border-b border-atlas-line bg-atlas-panel/40 px-4 py-3">
+        <section inert={fullscreen} className="border-b border-atlas-line bg-atlas-panel/40 px-4 py-3">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="min-w-0 max-w-3xl">
               <div className="flex flex-wrap items-center gap-2">
@@ -388,15 +540,39 @@ export function App() {
               >
                 {spec.summary}
               </p>
-              {summaryOverflow ? (
-                <button
-                  type="button"
-                  onClick={() => setSummaryOpen((open) => !open)}
-                  aria-expanded={summaryOpen}
-                  className="mt-0.5 text-[11px] font-medium text-cyan-300/80 hover:text-cyan-200"
-                >
-                  {summaryOpen ? 'Show less' : 'Read more'}
-                </button>
+              {/* the summary and the notes share one line of toggles */}
+              {summaryOverflow || spec.warnings.length ? (
+                <div className="mt-0.5 flex flex-wrap items-center gap-3">
+                  {summaryOverflow ? (
+                    <button
+                      type="button"
+                      onClick={() => setSummaryOpen((open) => !open)}
+                      aria-expanded={summaryOpen}
+                      className="text-[11px] font-medium text-cyan-300/80 hover:text-cyan-200"
+                    >
+                      {summaryOpen ? 'Show less' : 'Read more'}
+                    </button>
+                  ) : null}
+                  {spec.warnings.length ? (
+                    <button
+                      type="button"
+                      onClick={() => setNotesOpen((open) => !open)}
+                      aria-expanded={notesOpen}
+                      className="inline-flex items-center gap-1 text-[11px] text-amber-300/80 hover:text-amber-200"
+                    >
+                      <AlertTriangle className="h-3 w-3" />
+                      {spec.warnings.length} note{spec.warnings.length === 1 ? '' : 's'}
+                      {notesOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {notesOpen && spec.warnings.length ? (
+                <ul className="mt-1.5 space-y-1 rounded-lg border border-amber-400/20 bg-amber-400/5 px-3 py-2 text-[11px] leading-relaxed text-amber-100/80">
+                  {spec.warnings.map((warning, index) => (
+                    <li key={index}>{warning}</li>
+                  ))}
+                </ul>
               ) : null}
             </div>
 
@@ -440,77 +616,91 @@ export function App() {
             </div>
           </div>
 
-          {spec.warnings.length ? (
-            <div className="mt-2">
-              <button
-                type="button"
-                onClick={() => setNotesOpen((open) => !open)}
-                className="inline-flex items-center gap-1 text-[11px] text-amber-300/80 hover:text-amber-200"
-              >
-                <AlertTriangle className="h-3 w-3" />
-                {spec.warnings.length} note{spec.warnings.length === 1 ? '' : 's'}
-                {notesOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-              </button>
-              {notesOpen ? (
-                <ul className="mt-1.5 space-y-1 rounded-lg border border-amber-400/20 bg-amber-400/5 px-3 py-2 text-[11px] leading-relaxed text-amber-100/80">
-                  {spec.warnings.map((warning, index) => (
-                    <li key={index}>{warning}</li>
-                  ))}
-                </ul>
-              ) : null}
-            </div>
-          ) : null}
         </section>
       ) : null}
 
-      {/* main view */}
-      <main className="relative min-h-0 flex-1">
-        {!spec ? (
-          <div className="flex h-full items-center justify-center p-8 text-sm text-zinc-500">
-            {loading ? 'Loading architecture...' : 'Enter a model id or pick a preset to begin.'}
+      {/* main view: in full screen it stands alone, with a slim bar to switch views */}
+      <main
+        ref={mainRef}
+        className={
+          'flex min-h-0 flex-col ' + (fullscreen ? 'fixed inset-0 z-50 bg-atlas-bg' : 'relative flex-1')
+        }
+      >
+        {fullscreen ? (
+          <div className="flex items-center gap-2 border-b border-atlas-line bg-atlas-panel/80 px-3 py-1.5">
+            <Boxes className="h-3.5 w-3.5 shrink-0 text-cyan-300" />
+            <span className="truncate text-xs font-medium text-zinc-200">{spec?.model_name ?? 'ModelAtlas'}</span>
+            <div className="ml-auto flex items-center gap-2">
+              <ModeSwitcher mode={mode} onChange={setMode} />
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                aria-label="Exit full screen"
+                title="Exit full screen (F or Esc)"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-atlas-line bg-atlas-bg px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100"
+              >
+                <Minimize2 className="h-3.5 w-3.5" />
+                Exit full screen
+              </button>
+            </div>
           </div>
-        ) : mode === 'mindmap' ? (
-          <MacroMindmap
-            spec={spec}
-            selection={selection}
-            onSelect={handleSelect}
-            onInspect={handleInspect}
-          />
-        ) : mode === 'inspector' ? (
-          <LayerInspector
-            spec={spec}
-            selection={selection}
-            onChangeSelection={handleInspectorChange}
-            onOpenDetails={handleOpenDetails}
-          />
-        ) : mode === '3d' ? (
-          <Suspense
-            fallback={<div className="flex h-full items-center justify-center text-sm text-zinc-500">Loading the 3D view...</div>}
-          >
-            <SceneView
+        ) : null}
+
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          {!spec ? (
+            <div className="flex h-full items-center justify-center p-8 text-sm text-zinc-500">
+              {loading ? 'Loading architecture...' : 'Enter a model id or pick a preset to begin.'}
+            </div>
+          ) : mode === 'mindmap' ? (
+            <MacroMindmap
+              spec={spec}
+              selection={selection}
+              onSelect={handleSelect}
+              onInspect={handleInspect}
+              fullscreen={fullscreen}
+              onFullscreen={toggleFullscreen}
+            />
+          ) : mode === 'inspector' ? (
+            <LayerInspector
               spec={spec}
               selection={selection}
               onChangeSelection={handleInspectorChange}
               onOpenDetails={handleOpenDetails}
-              onInspect={handleInspect}
-              presets={presets}
-              activePreset={activePreset}
+              fullscreen={fullscreen}
+              onFullscreen={toggleFullscreen}
             />
-          </Suspense>
-        ) : (
-          <InfographicPoster spec={spec} />
-        )}
+          ) : mode === '3d' ? (
+            <Suspense
+              fallback={<div className="flex h-full items-center justify-center text-sm text-zinc-500">Loading the 3D view...</div>}
+            >
+              <SceneView
+                spec={spec}
+                selection={selection}
+                onChangeSelection={handleInspectorChange}
+                onOpenDetails={handleOpenDetails}
+                onInspect={handleInspect}
+                presets={presets}
+                activePreset={activePreset}
+                registry={registry}
+                fullscreen={fullscreen}
+                onFullscreen={toggleFullscreen}
+              />
+            </Suspense>
+          ) : (
+            <InfographicPoster spec={spec} fullscreen={fullscreen} onFullscreen={toggleFullscreen} />
+          )}
 
-        {spec ? (
-          <LayerDetailDrawer
-            spec={spec}
-            selection={selection}
-            open={drawerOpen}
-            onClose={() => setDrawerOpen(false)}
-            onInspect={handleInspect}
-            onSelect={handleSelect}
-          />
-        ) : null}
+          {spec ? (
+            <LayerDetailDrawer
+              spec={spec}
+              selection={selection}
+              open={drawerOpen}
+              onClose={() => setDrawerOpen(false)}
+              onInspect={handleInspect}
+              onSelect={handleSelect}
+            />
+          ) : null}
+        </div>
       </main>
 
       {settingsOpen ? (

@@ -477,3 +477,19 @@ class PresetSummary(BaseModel):
     active_params: int
     num_layers: int
     generator: Generator
+
+
+class RegistryEntry(BaseModel):
+    """One model an account saved to its registry (backend/registry.py)."""
+
+    id: str
+    model_name: str
+    source_type: SourceType
+    model_id: Optional[str] = None
+    url: Optional[str] = None
+    total_params: int
+    active_params: int
+    num_layers: int
+    generator: Generator
+    #: When the account saved it (UTC, ISO 8601).
+    saved_at: str

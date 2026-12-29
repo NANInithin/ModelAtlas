@@ -3,6 +3,7 @@ import { Download, FileCode, Loader2, Maximize2, Scan } from 'lucide-react';
 import type { InfographicPosterProps } from './contracts';
 import type { ArchitectureSpec } from '../types';
 import { buildPosterSvg, inlinePosterMarkup } from '../lib/posterSvg';
+import { FullScreenButton } from './ui';
 
 /** "Qwen/Qwen3-30B-A3B" -> "qwen3-30b-a3b". */
 function fileBase(spec: ArchitectureSpec): string {
@@ -26,7 +27,7 @@ function triggerDownload(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-export function InfographicPoster({ spec }: InfographicPosterProps) {
+export function InfographicPoster({ spec, fullscreen, onFullscreen }: InfographicPosterProps) {
   const poster = useMemo(() => buildPosterSvg(spec), [spec]);
   const markup = useMemo(() => inlinePosterMarkup(poster.svg), [poster.svg]);
 
@@ -161,6 +162,8 @@ export function InfographicPoster({ spec }: InfographicPosterProps) {
             {busy === 'png' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
             Download PNG (2x)
           </button>
+
+          {onFullscreen && !fullscreen ? <FullScreenButton onClick={onFullscreen} size="md" /> : null}
         </div>
       </div>
 

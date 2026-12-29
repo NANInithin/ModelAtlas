@@ -109,6 +109,8 @@ export class SceneEngine {
 
   onPick: ((pick: Pick | null) => void) | null = null;
   onHover: ((pick: Pick | null) => void) | null = null;
+  /** Called after every rendered frame; a recording composes its next frame there. */
+  onFrame: (() => void) | null = null;
 
   private readonly renderer: THREE.WebGLRenderer;
   private readonly host: HTMLElement;
@@ -146,6 +148,8 @@ export class SceneEngine {
   private readonly lastTarget = new THREE.Vector3();
   private movedAt = 0;
   private hoverAt: { x: number; y: number } | null = null;
+  /** True while a recording runs: the reduced-motion preference is overruled. */
+  private forcedMotion = false;
 
   constructor(host: HTMLElement) {
     this.host = host;
@@ -476,7 +480,7 @@ export class SceneEngine {
   /** Glide the camera to a position / target pair. */
   flyTo(position: THREE.Vector3, target: THREE.Vector3, ms = 650): void {
     this.labelsDirty = true;
-    if (ms <= 0 || this.reducedMotion) {
+    if (ms <= 0 || (this.reducedMotion && !this.forcedMotion)) {
       this.tween = null;
       this.camera.position.copy(position);
       this.controls.target.copy(target);
@@ -499,10 +503,51 @@ export class SceneEngine {
     this.flyTo(point.clone().addScaledVector(direction, distance), point, ms);
   }
 
-  /** PNG data URL of the current view (HTML labels are not part of it). */
-  capture(): string {
+  /** Size of the view in CSS pixels. */
+  size(): { width: number; height: number } {
+    return { width: this.width, height: this.height };
+  }
+
+  /**
+   * Draw the current view into a 2D context: the rendered scene with the HTML
+   * labels on top of it, scaled to the given box (in the context's units).
+   *
+   * A capture of the WebGL canvas alone would lose every name, so PNG and
+   * video frames go through here.
+   */
+  drawTo(context: CanvasRenderingContext2D, x: number, y: number, width: number, height: number): void {
     this.renderer.render(this.scene, this.camera);
-    return this.renderer.domElement.toDataURL('image/png');
+    context.drawImage(this.renderer.domElement, x, y, width, height);
+    const scale = width / this.width;
+    const origin = this.host.getBoundingClientRect();
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    for (const { el } of this.labelEls) {
+      if (el.style.display === 'none') continue;
+      const box = el.getBoundingClientRect();
+      if (!box.width || !box.height) continue;
+      const left = x + (box.left - origin.left) * scale;
+      const top = y + (box.top - origin.top) * scale;
+      const boxWidth = box.width * scale;
+      const boxHeight = box.height * scale;
+      const style = getComputedStyle(el);
+      context.font = style.fontWeight + ' ' + parseFloat(style.fontSize) * scale + 'px ' + style.fontFamily;
+      context.fillStyle = 'rgba(9, 9, 11, 0.8)';
+      context.strokeStyle = '#27272a';
+      context.lineWidth = Math.max(0.5, scale);
+      context.beginPath();
+      if (context.roundRect) context.roundRect(left, top, boxWidth, boxHeight, 4 * scale);
+      else context.rect(left, top, boxWidth, boxHeight);
+      context.fill();
+      context.stroke();
+      context.fillStyle = style.color;
+      context.fillText(el.textContent ?? '', left + boxWidth / 2, top + boxHeight / 2 + 0.5 * scale);
+    }
+  }
+
+  /** Let time flow even when the visitor asked for reduced motion: a recording of the play needs it. */
+  setForcedMotion(on: boolean): void {
+    this.forcedMotion = on;
   }
 
   dispose(): void {
@@ -541,9 +586,10 @@ export class SceneEngine {
     this.raf = requestAnimationFrame(this.loop);
     const dt = Math.min(0.05, this.last ? (now - this.last) / 1000 : 0.016);
     this.last = now;
-    if (!this.reducedMotion) this.time += dt;
+    const still = this.reducedMotion && !this.forcedMotion;
+    if (!still) this.time += dt;
     this.stepTween(now);
-    this.content?.tick?.(this.time, this.reducedMotion ? 0 : dt);
+    this.content?.tick?.(this.time, still ? 0 : dt);
     this.controls.update();
     const rested = this.trackRest(now);
     this.stepHover();
@@ -554,6 +600,7 @@ export class SceneEngine {
       this.labelsDirty = false;
     }
     this.renderer.render(this.scene, this.camera);
+    this.onFrame?.();
   };
 
   /** True once the view has not moved by a tenth of a pixel for REST_MS. */

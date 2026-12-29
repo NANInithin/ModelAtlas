@@ -41,7 +41,7 @@ class SessionStatus(BaseModel):
 
 
 def _database() -> Path:
-    return settings.CACHE_DIR / "accounts.sqlite3"
+    return settings.accounts_database()
 
 
 def _cookie_name() -> str:
@@ -79,10 +79,18 @@ def session_email(request: Request) -> str | None:
     return row[0] if row is not None else None
 
 
-def require_session(request: Request) -> None:
-    if session_email(request) is None:
+def require_account(request: Request) -> str:
+    """Email of the signed-in account, or 401.  The request must come from ModelAtlas."""
+
+    email = session_email(request)
+    if email is None:
         raise HTTPException(401, "Sign in to use this feature.")
     _require_same_origin(request)
+    return email
+
+
+def require_session(request: Request) -> None:
+    require_account(request)
 
 
 def set_password(email: str, password: str) -> None:
