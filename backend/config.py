@@ -39,6 +39,13 @@ URL_CACHE_DIR = CACHE_DIR / "urls"
 SPEC_CACHE_DIR = CACHE_DIR / "specs"
 PRESETS_DIR = Path(__file__).resolve().parent / "presets"
 
+
+def accounts_database() -> Path:
+    """SQLite file with the accounts, their sessions and their registries (auth.py, registry.py)."""
+
+    return CACHE_DIR / "accounts.sqlite3"
+
+
 # --- LLM provider: any OpenAI-compatible chat completions endpoint -------
 # LLM_* wins; MINIMAX_* is the deprecated fallback.
 LLM_API_KEY = _env("LLM_API_KEY") or _env("MINIMAX_API_KEY")

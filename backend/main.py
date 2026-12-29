@@ -1,4 +1,4 @@
-"""FastAPI application: /api/analyze, /api/presets, /api/toy, /api/health, /api/cache, /api/llm/verify.
+"""FastAPI application: /api/analyze, /api/presets, /api/registry, /api/toy, /api/health, /api/cache, /api/llm/verify.
 
 Run from the project root:
 
@@ -19,9 +19,11 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from . import config as settings
-from .auth import require_session, router as auth_router, session_email
+from . import registry
+from .auth import require_account, require_session, router as auth_router, session_email
 from .byok import EndpointError, describe_error, redact, validate_endpoint
 from .analyzer import Arch
 from .compiler import chat, compile_spec, make_client
@@ -34,6 +36,7 @@ from .schemas import (
     LLMVerifyRequest,
     LLMVerifyResult,
     PresetSummary,
+    RegistryEntry,
     ToyBundle,
     ToyRequest,
 )
@@ -45,7 +48,11 @@ log = logging.getLogger("modelatlas")
 CACHE_VERSION = "2"
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][\w.\-]*(?:/[A-Za-z0-9][\w.\-]*)?$")
 PRESET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9\-]*$")
+REGISTRY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9\-]{7,39}$")
 URL_RE = re.compile(r"^https?://\S+$", re.I)
+
+# Bodies larger than this are refused before they are read (a spec plus its JSON envelope).
+REGISTRY_BODY_LIMIT = registry.MAX_SPEC_BYTES + 200_000
 
 # "Test connection": one short prompt, no retries, a short timeout.
 VERIFY_TIMEOUT = 30.0
@@ -186,6 +193,73 @@ def get_preset_toy(preset_id: str) -> ToyBundle:
     if not path.exists():
         raise HTTPException(status_code=404, detail=f"No toy forward pass is bundled for preset '{preset_id}'.")
     return ToyBundle.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+async def _read_registry_body(request: Request) -> bytes:
+    """The request body, refused as soon as it is larger than a registry entry can be."""
+
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > REGISTRY_BODY_LIMIT:
+            raise HTTPException(status_code=413, detail="This model is too large to save.")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@app.get("/api/registry", response_model=list[RegistryEntry])
+def list_registry(request: Request, response: Response) -> list[RegistryEntry]:
+    """The signed-in account's saved models, most recently saved first."""
+
+    response.headers["Cache-Control"] = "no-store"
+    return registry.list_entries(require_account(request))
+
+
+@app.get("/api/registry/{entry_id}", response_model=ArchitectureSpec)
+def get_registry_entry(entry_id: str, request: Request, response: Response) -> ArchitectureSpec:
+    email = require_account(request)
+    response.headers["Cache-Control"] = "no-store"
+    if not REGISTRY_ID_RE.fullmatch(entry_id):
+        raise HTTPException(status_code=400, detail="Invalid registry id.")
+    payload = registry.load(email, entry_id)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="This model is not in your registry.")
+    try:
+        return ArchitectureSpec.model_validate_json(payload)
+    except ValidationError as exc:
+        log.error("Unreadable registry entry %s: %s", entry_id, exc)
+        raise HTTPException(
+            status_code=500, detail="This saved model could not be read. Analyze it again and save it."
+        ) from exc
+
+
+@app.post("/api/registry", response_model=RegistryEntry, status_code=201)
+async def save_registry_entry(request: Request) -> RegistryEntry:
+    """Save a compiled spec to the signed-in account's registry (backend/registry.py)."""
+
+    email = require_account(request)
+    body = await _read_registry_body(request)
+    try:
+        spec = ArchitectureSpec.model_validate_json(body)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="This is not a valid architecture spec.") from exc
+    try:
+        return registry.save(email, spec)
+    except registry.SpecTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except registry.RegistryBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@app.delete("/api/registry/{entry_id}", status_code=204)
+def delete_registry_entry(entry_id: str, request: Request) -> Response:
+    email = require_account(request)
+    if not REGISTRY_ID_RE.fullmatch(entry_id):
+        raise HTTPException(status_code=400, detail="Invalid registry id.")
+    if not registry.delete(email, entry_id):
+        raise HTTPException(status_code=404, detail="This model is not in your registry.")
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/toy", response_model=ToyBundle)

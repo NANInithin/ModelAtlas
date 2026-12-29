@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { Maximize2 } from 'lucide-react';
 import { ACCENT_HEX, accentAlpha, type AccentName } from '../lib/theme';
 
 export function Panel({
@@ -80,4 +81,36 @@ export function StatTile({
 
 export function Muted({ children }: { children: ReactNode }) {
   return <span className="italic text-zinc-500">{children}</span>;
+}
+
+/**
+ * The full screen button every view puts in its top-right corner.  A view
+ * hides it while it is full screen: the slim bar then has "Exit full screen".
+ */
+export function FullScreenButton({
+  onClick,
+  size = 'sm',
+  className = '',
+}: {
+  onClick: () => void;
+  /** 'md' matches the taller poster toolbar; 'sm' the view headers. */
+  size?: 'sm' | 'md';
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label="Full screen preview"
+      title="Full screen preview (F)"
+      className={
+        'inline-flex items-center gap-1.5 border border-atlas-line bg-atlas-bg font-medium text-zinc-300 transition hover:border-zinc-600 hover:text-zinc-100 ' +
+        (size === 'md' ? 'h-8 rounded-lg px-3 text-xs' : 'rounded-md px-2 py-1 text-[11px]') +
+        (className ? ' ' + className : '')
+      }
+    >
+      <Maximize2 className="h-3.5 w-3.5" />
+      Full screen
+    </button>
+  );
 }

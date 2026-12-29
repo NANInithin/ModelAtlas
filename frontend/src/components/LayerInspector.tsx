@@ -8,7 +8,7 @@ import { LayerPicker } from './inspector/LayerPicker';
 import { FlowStrip } from './inspector/FlowStrip';
 import { StageView } from './inspector/StageView';
 import { Packet, ShapeChip } from './inspector/primitives';
-import { Badge } from './ui';
+import { Badge, FullScreenButton } from './ui';
 import { formatParams, isUndisclosed, stackLayerCount } from '../lib/format';
 import { ACCENT_HEX, BLOCK_LABEL, accentAlpha, accentForBlock } from '../lib/theme';
 
@@ -22,7 +22,14 @@ function paramsLine(group: LayerGroup | null): string {
   return total + ' total / ' + active + ' active';
 }
 
-export function LayerInspector({ spec, selection, onChangeSelection, onOpenDetails }: LayerInspectorProps) {
+export function LayerInspector({
+  spec,
+  selection,
+  onChangeSelection,
+  onOpenDetails,
+  fullscreen,
+  onFullscreen,
+}: LayerInspectorProps) {
   const group = useMemo(
     () => spec.layer_groups.find((item) => item.id === selection?.groupId) ?? null,
     [spec, selection],
@@ -145,6 +152,7 @@ export function LayerInspector({ spec, selection, onChangeSelection, onOpenDetai
           <Info className="h-3.5 w-3.5" />
           Details
         </button>
+        {onFullscreen && !fullscreen ? <FullScreenButton onClick={onFullscreen} /> : null}
       </header>
 
       <LayerPicker spec={spec} selection={selection} group={group} onChangeSelection={onChangeSelection} />

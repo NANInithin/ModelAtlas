@@ -1,4 +1,4 @@
-import type { ArchitectureSpec, LLMConfig, LLMVerifyResult, ToyBundle } from '../types';
+import type { ArchitectureSpec, Generator, LLMConfig, LLMVerifyResult, SourceType, ToyBundle } from '../types';
 import bundledIndex from '../presets/index.json';
 import qwen from '../presets/qwen3-30b-a3b.json';
 import deepseek from '../presets/deepseek-v3.json';
@@ -6,10 +6,33 @@ import minimax from '../presets/minimax-m4.json';
 
 export interface PresetEntry {
   id: string;
-  file: string;
+  /** Bundled index only: the preset's JSON file. */
+  file?: string;
   description: string;
   /** Toy-scale forward pass bundled with the preset, when there is one. */
   toy?: string;
+  /** What the backend adds to a manifest entry (/api/presets). */
+  model_name?: string;
+  source_type?: SourceType;
+  total_params?: number;
+  active_params?: number;
+  num_layers?: number;
+  generator?: Generator;
+}
+
+/** One model the signed-in account saved to its registry (/api/registry). */
+export interface RegistryEntry {
+  id: string;
+  model_name: string;
+  source_type: SourceType;
+  model_id: string | null;
+  url: string | null;
+  total_params: number;
+  active_params: number;
+  num_layers: number;
+  generator: Generator;
+  /** When it was saved (UTC, ISO 8601). */
+  saved_at: string;
 }
 
 export interface Health {
@@ -159,6 +182,34 @@ export async function loadToy(spec: ArchitectureSpec, presetId: string | null): 
   } catch {
     return null;
   }
+}
+
+// --- per-account registry (backend/registry.py) ---------------------------
+
+/** The signed-in account's saved models; empty when nobody is signed in or the backend is offline. */
+export async function listRegistry(): Promise<RegistryEntry[]> {
+  try {
+    return await getJson<RegistryEntry[]>('/api/registry', { headers: WRITE_HEADERS });
+  } catch {
+    return [];
+  }
+}
+
+export async function loadRegistryEntry(id: string): Promise<ArchitectureSpec> {
+  return asSpec(await getJson<unknown>('/api/registry/' + encodeURIComponent(id), { headers: WRITE_HEADERS }));
+}
+
+/** Save a compiled spec; saving the same model again replaces its entry. */
+export async function saveToRegistry(spec: ArchitectureSpec): Promise<RegistryEntry> {
+  return getJson<RegistryEntry>('/api/registry', {
+    method: 'POST',
+    headers: WRITE_HEADERS,
+    body: JSON.stringify(spec),
+  });
+}
+
+export async function deleteRegistryEntry(id: string): Promise<void> {
+  await apiRequest('/api/registry/' + encodeURIComponent(id), { method: 'DELETE', headers: WRITE_HEADERS });
 }
 
 export async function analyze(request: AnalyzeRequest): Promise<ArchitectureSpec> {

@@ -7,18 +7,19 @@
  * scenes are plain three.js objects driven by SceneEngine.
  */
 
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { ArrowLeft, Camera, ChevronRight, Info, Pause, Play, RotateCcw, Send, Square } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { ArrowLeft, Camera, ChevronRight, Info, Pause, Play, RotateCcw, Send, Square, Video } from 'lucide-react';
 import type { SceneViewProps } from '../contracts';
 import type { ArchitectureSpec, LayerGroup, ToyBundle, WeightMatrix } from '../../types';
-import { loadPreset, loadToy } from '../../lib/api';
+import { loadPreset, loadRegistryEntry, loadToy } from '../../lib/api';
 import { formatBytes, formatParams, groupForLayer, stackLayerCount } from '../../lib/format';
 import { BLOCK_LABEL, accentForBlock } from '../../lib/theme';
 import { buildSteps } from '../inspector/pipeline';
 import { FlowStrip } from '../inspector/FlowStrip';
 import { LayerPicker } from '../inspector/LayerPicker';
-import { Badge } from '../ui';
+import { Badge, FullScreenButton } from '../ui';
 import { SceneEngine, type Pick } from './engine';
+import { composeFrame, download, drawFrame, recordCanvas, recordingSupported, type Frame, type Recording } from './capture';
 import { buildBlock, slabTooltip, type BlockModel } from './block';
 import { buildMicro, cellTooltip, type MicroModel } from './micro';
 import {
@@ -44,6 +45,20 @@ interface HoverInfo {
 interface LayerPick {
   groupId: string;
   layerIndex: number;
+}
+
+/** What a view says about itself: the HUD legend, and the text of every PNG and video frame. */
+interface ViewDetails {
+  title: string;
+  subtitle: string;
+  lines: string[];
+}
+
+/** A recording in progress: what is being recorded, and which part of the play is running. */
+interface RecordingState {
+  /** One layer: its forward pass.  End to end: one token through the whole model. */
+  mode: 'layer' | 'e2e';
+  phase: 'tower' | 'block';
 }
 
 /** Milliseconds per pipeline step while the block plays. */
@@ -102,7 +117,18 @@ function Legend({ title, lines }: { title: string; lines: string[] }) {
   );
 }
 
-export default function SceneView({ spec, selection, onChangeSelection, onOpenDetails, onInspect, presets, activePreset }: SceneViewProps) {
+export default function SceneView({
+  spec,
+  selection,
+  onChangeSelection,
+  onOpenDetails,
+  onInspect,
+  presets,
+  activePreset,
+  registry,
+  fullscreen,
+  onFullscreen,
+}: SceneViewProps) {
   const [level, setLevel] = useState<Level>('tower');
   const [macro, setMacro] = useState<Macro>('tower');
   const [toy, setToy] = useState<ToyBundle | null>(null);
@@ -120,6 +146,12 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
   const [check, setCheck] = useState<{ deviation: number; scale: number } | null>(null);
   const [hover, setHover] = useState<HoverInfo | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [recording, setRecording] = useState<RecordingState | null>(null);
+  const [recordOpen, setRecordOpen] = useState(false);
+  const [recordError, setRecordError] = useState<string | null>(null);
+  const [recordSeconds, setRecordSeconds] = useState(0);
+  /** True while a recording runs: time flows even when the visitor asked for reduced motion. */
+  const [animate, setAnimate] = useState(false);
 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const tooltipRef = useRef<HTMLDivElement | null>(null);
@@ -130,6 +162,14 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
   const microRef = useRef<MicroModel | null>(null);
   const pointerRef = useRef({ x: 0, y: 0 });
   const hoverKeyRef = useRef('');
+  const recordingRef = useRef<RecordingState | null>(null);
+  const recorderRef = useRef<Recording | null>(null);
+  const frameRef = useRef<Frame | null>(null);
+  /** Whether the video of a finished recording is saved (it is not when the view is left). */
+  const saveRef = useRef(true);
+  const recordMenuRef = useRef<HTMLDivElement | null>(null);
+  /** The latest describeView, for the frames a recording draws while React is not rendering. */
+  const describeRef = useRef<() => ViewDetails>(() => ({ title: '', subtitle: '', lines: [] }));
 
   const group = useMemo(() => spec.layer_groups.find((item) => item.id === selection?.groupId) ?? null, [spec, selection]);
   const trace = useMemo(() => toy?.traces.find((item) => item.group_id === group?.id) ?? null, [toy, group]);
@@ -183,8 +223,12 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
       setCompareSpec(null);
       return;
     }
+    // "preset:<id>" or "registry:<id>": where the comparison is loaded from.
+    const split = compareId.indexOf(':');
+    const kind = compareId.slice(0, split);
+    const id = compareId.slice(split + 1);
     let cancelled = false;
-    void loadPreset(compareId)
+    void (kind === 'registry' ? loadRegistryEntry(id) : loadPreset(id))
       .then((next) => {
         if (!cancelled) setCompareSpec(next);
       })
@@ -432,7 +476,7 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
           mirror: true,
           labelTicks: 8,
           compact: true,
-          reducedMotion: engine.reducedMotion,
+          reducedMotion: engine.reducedMotion && !animate,
         }),
         buildTower(other, {
           name: compareSpec.model_name,
@@ -442,11 +486,16 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
           tag: 'compare',
           labelTicks: 8,
           compact: true,
-          reducedMotion: engine.reducedMotion,
+          reducedMotion: engine.reducedMotion && !animate,
         }),
       );
     } else {
-      model = buildTower(own, { name: spec.model_name, selection, contextTokens, reducedMotion: engine.reducedMotion });
+      model = buildTower(own, {
+        name: spec.model_name,
+        selection,
+        contextTokens,
+        reducedMotion: engine.reducedMotion && !animate,
+      });
     }
     towerRef.current = model;
     engine.setContent(model.content, { insets: INSETS });
@@ -455,7 +504,7 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
       towerRef.current = null;
       setJourney(false);
     };
-  }, [level, macro, spec, compareSpec, dtype]);
+  }, [level, macro, spec, compareSpec, dtype, animate]);
 
   useEffect(() => {
     towerRef.current?.setSelected(selection);
@@ -499,16 +548,18 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
 
   // --- stepping and keys ---------------------------------------------------
   useEffect(() => {
-    if (!playing || level !== 'block' || steps.length < 2) return;
+    // A recording drives the steps itself, so that it can tell when the play is over.
+    if (!playing || recording || level !== 'block' || steps.length < 2) return;
     const timer = window.setTimeout(() => setStepIndex((index) => (index + 1) % steps.length), STEP_MS);
     return () => window.clearTimeout(timer);
-  }, [playing, level, stepIndex, steps.length]);
+  }, [playing, recording, level, stepIndex, steps.length]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName ?? '';
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || target?.isContentEditable) return;
+      if (recordingRef.current) return;
       if (event.key === 'Escape') {
         if (level === 'micro') setLevel('block');
         else if (level === 'block') setLevel('tower');
@@ -571,14 +622,152 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
       if (owner) onChangeSelection({ groupId: owner.id, layerIndex: layer });
     });
   };
+  // --- capture and recording ----------------------------------------------
+  const fileBase = (): string => spec.model_name.replace(/[^\w.-]+/g, '-');
+
+  /** PNG of the current view: the scene, its labels, the details and the site link. */
   const capture = (): void => {
     const engine = engineRef.current;
     if (!engine) return;
-    const link = document.createElement('a');
-    link.href = engine.capture();
-    link.download = spec.model_name.replace(/[^\w.-]+/g, '-') + '-' + (level === 'tower' ? macro : level) + '.png';
-    link.click();
+    setRecordError(null);
+    try {
+      const frame = composeFrame(engine, describeView());
+      frame.canvas.toBlob((blob) => {
+        if (!blob) {
+          setRecordError('The PNG could not be encoded.');
+          return;
+        }
+        download(blob, fileBase() + '-' + (level === 'tower' ? macro : level) + '.png');
+      }, 'image/png');
+    } catch (err) {
+      setRecordError(message(err));
+    }
   };
+
+  const finishRecording = useCallback((save: boolean): void => {
+    const recorder = recorderRef.current;
+    recordingRef.current = null;
+    recorderRef.current = null;
+    frameRef.current = null;
+    const engine = engineRef.current;
+    if (engine) {
+      engine.onFrame = null;
+      engine.setForcedMotion(false);
+    }
+    towerRef.current?.stopJourney();
+    saveRef.current = save;
+    recorder?.stop();
+    setRecording(null);
+    setAnimate(false);
+    setJourney(false);
+  }, []);
+
+  // Leaving the view in the middle of a recording drops it.  Declared before
+  // the effects that drive the play, so that it runs first on unmount.
+  useEffect(() => () => finishRecording(false), [finishRecording]);
+  const startRecording = (mode: 'layer' | 'e2e'): void => {
+    const engine = engineRef.current;
+    setRecordOpen(false);
+    if (!engine) return;
+    if (mode === 'layer' && !group) {
+      setRecordError('Select a layer first: its forward pass is what gets recorded.');
+      return;
+    }
+    if (!recordingSupported()) {
+      setRecordError('This browser cannot record video (MediaRecorder is unavailable).');
+      return;
+    }
+    setRecordError(null);
+    saveRef.current = true;
+    try {
+      // The play switches to the view it records: size the frames for that one.
+      const frame = composeFrame(
+        engine,
+        describeView(mode === 'e2e' ? { level: 'tower', macro: 'tower' } : { level: 'block', macro }),
+      );
+      frameRef.current = frame;
+      recorderRef.current = recordCanvas(frame.canvas, (blob, extension) => {
+        if (saveRef.current) {
+          download(blob, fileBase() + '-' + (mode === 'e2e' ? 'end-to-end' : 'layer') + '.' + extension);
+        }
+      });
+      engine.onFrame = () => {
+        const current = frameRef.current;
+        if (current) drawFrame(current.context, engine, describeRef.current(), current.layout);
+      };
+      engine.setForcedMotion(true);
+    } catch (err) {
+      saveRef.current = false;
+      recorderRef.current?.stop();
+      recorderRef.current = null;
+      frameRef.current = null;
+      engine.onFrame = null;
+      engine.setForcedMotion(false);
+      setRecordError(message(err));
+      return;
+    }
+    setPlaying(false);
+    setMatrix(null);
+    setStepIndex(0);
+    setAnimate(true);
+    const next: RecordingState = { mode, phase: mode === 'e2e' ? 'tower' : 'block' };
+    recordingRef.current = next;
+    setRecording(next);
+    if (mode === 'e2e') {
+      setMacro('tower');
+      setLevel('tower');
+    } else {
+      setLevel('block');
+    }
+  };
+
+  // End to end: the token's journey up the tower is the play that gets recorded.
+  useEffect(() => {
+    if (!recording || recording.phase !== 'tower' || level !== 'tower' || macro !== 'tower') return;
+    const model = towerRef.current;
+    if (!model) return;
+    model.playJourney((layer) => {
+      if (layer === null) {
+        if (recordingRef.current) finishRecording(true);
+        else setJourney(false);
+        return;
+      }
+      const owner = groupForLayer(spec.layer_groups, layer);
+      if (owner) onChangeSelection({ groupId: owner.id, layerIndex: layer });
+    });
+    setJourney(true);
+    return () => model.stopJourney();
+  }, [recording, level, macro, spec, onChangeSelection, finishRecording]);
+
+  // One layer: the pipeline steps play once, from the first to the last.
+  useEffect(() => {
+    if (!recording || recording.phase !== 'block' || level !== 'block') return;
+    const last = Math.max(0, steps.length - 1);
+    if (stepIndex >= last) {
+      const timer = window.setTimeout(() => finishRecording(true), STEP_MS);
+      return () => window.clearTimeout(timer);
+    }
+    const timer = window.setTimeout(() => setStepIndex((index) => Math.min(index + 1, last)), STEP_MS);
+    return () => window.clearTimeout(timer);
+  }, [recording, level, stepIndex, steps.length, finishRecording]);
+
+  useEffect(() => {
+    if (!recording) return;
+    const started = Date.now();
+    setRecordSeconds(0);
+    const timer = window.setInterval(() => setRecordSeconds(Math.floor((Date.now() - started) / 1000)), 500);
+    return () => window.clearInterval(timer);
+  }, [recording]);
+
+  useEffect(() => {
+    if (!recordOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!recordMenuRef.current?.contains(event.target as Node)) setRecordOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [recordOpen]);
+
   const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
     pointerRef.current = { x: event.clientX, y: event.clientY };
   };
@@ -594,28 +783,62 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
     );
   }
 
-  const legend = ((): { title: string; lines: string[] } => {
-    if (level === 'tower' && macro === 'tower') {
+  /**
+   * What a view shows: the HUD legend, and the text of every PNG and video
+   * frame.  `where` is the view itself unless a recording asks about the
+   * view it is about to switch to, so that its frames are sized for it.
+   */
+  const describeView = (where: { level: Level; macro: Macro } = { level, macro }): ViewDetails => {
+    if (where.level === 'tower' && where.macro === 'tower') {
+      const perToken = spec.metrics.kv_cache_bytes_per_token;
       return {
         title: 'One floor per layer',
+        subtitle: 'Tower · ' + spec.model_name + (compareSpec ? ' vs ' + compareSpec.model_name : ''),
         lines: [
           "Floor thickness is the layer's parameter count; the cyan column is the KV cache at the chosen context.",
           'Click a floor to select it, double-click to step inside. Drag to orbit, scroll to zoom.',
+          'KV cache: ' +
+            formatBytes(perToken) +
+            ' per token, ' +
+            formatBytes(perToken * contextTokens) +
+            ' at ' +
+            contextTokens.toLocaleString('en-US') +
+            ' tokens.',
+          selection && selection.layerIndex !== null && group
+            ? 'Selected: layer ' + selection.layerIndex + ' · ' + BLOCK_LABEL[group.block_type] + ' · ' + paramsLine(group)
+            : '',
         ],
       };
     }
-    if (level === 'tower') {
+    if (where.level === 'tower') {
       return {
         title: 'Every weight matrix as a building',
+        subtitle: 'Parameter skyline · ' + DTYPE_LABEL[dtype] + ' · ' + spec.model_name,
         lines: [
           'Height is its size at the chosen dtype (square-root scale), footprint its shape (log scale).',
           'The bright core is the part one token reads. Click a building to select its layer.',
+          group
+            ? 'Selected: ' +
+              group.name +
+              (selection?.layerIndex != null ? ' · layer ' + selection.layerIndex : '') +
+              ' · ' +
+              paramsLine(group)
+            : '',
         ],
       };
     }
-    if (level === 'block') {
+    if (where.level === 'block') {
       return {
         title: 'Inside one block',
+        subtitle: group
+          ? 'Block · ' +
+            (selection?.layerIndex != null ? 'layer ' + selection.layerIndex + ' of ' + Math.max(0, layerCount - 1) + ' · ' : '') +
+            group.name +
+            ' · ' +
+            BLOCK_LABEL[group.block_type] +
+            ' · ' +
+            paramsLine(group)
+          : 'Block',
         lines: [
           toyStatus === 'loading'
             ? 'Running the toy-scale forward pass…'
@@ -627,14 +850,41 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
             ? "A slab's side is log₁₀ of its parameters; bright rows are the token's strongest inputs."
             : "A slab's side is log₁₀ of its parameters.",
           trace ? 'Click a slab for its dot product, a token to follow it.' : '',
+          step
+            ? 'Step ' +
+              (stepIndex + 1) +
+              ' of ' +
+              steps.length +
+              ' · ' +
+              step.stage +
+              ' · ' +
+              step.inputShape +
+              ' → ' +
+              step.outputShape
+            : '',
         ],
       };
     }
     return {
       title: 'One dot product',
+      subtitle:
+        'Dot product · ' +
+        (selectedMatrix
+          ? selectedMatrix.label + (matrix && selectedMatrix.count > 1 ? ' · expert ' + matrix.copy : '') + ' · token t' + token + ' · '
+          : '') +
+        spec.model_name,
       lines: [
         trace?.scale_note ?? '',
         'Each cell is one toy weight; the sweep multiplies the input by a column and accumulates the output.',
+        selectedMatrix
+          ? matrixShape(selectedMatrix) +
+            ' · ' +
+            matrixParams(selectedMatrix) +
+            ' params · ' +
+            formatBytes(matrixBytes(selectedMatrix, dtype)) +
+            ' at ' +
+            DTYPE_LABEL[dtype]
+          : '',
         check
           ? 'Recomputed here: x·W differs from the Python trace by at most ' +
             check.deviation.toFixed(4) +
@@ -644,7 +894,9 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
           : '',
       ],
     };
-  })();
+  };
+  const view = describeView();
+  describeRef.current = describeView;
 
   const layerIndex = selection?.layerIndex ?? null;
   const tokenCount = trace?.tokens ?? 0;
@@ -654,7 +906,18 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
     matrix && selectedMatrix && matrix.key.startsWith('shared_') && trace ? Array.from({ length: trace.toy.shared_experts }, (_, i) => i) : [];
 
   return (
-    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+    <div className="relative flex h-full min-h-0 flex-col overflow-hidden">
+      {recording ? (
+        <>
+          {/* the play runs by itself: clicks wait until the recording is stopped */}
+          <div className="absolute inset-0 z-20" aria-hidden="true" />
+          <div className="pointer-events-none absolute bottom-2 right-2 z-30 flex items-center gap-1.5 rounded-md border border-atlas-line bg-zinc-950/90 px-2 py-1 text-[11px] text-zinc-300">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+            Recording {recording.mode === 'e2e' ? 'end to end' : 'one layer'}
+          </div>
+        </>
+      ) : null}
+
       {/* header: where am I, and what can I do here */}
       <header className="flex flex-wrap items-center gap-2 border-b border-atlas-line bg-atlas-panel/70 px-3 py-2">
         <nav className="flex min-w-0 items-center gap-1 text-xs" aria-label="3D level">
@@ -709,15 +972,26 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
                   {contextTokens.toLocaleString('en-US')} tok · {formatBytes(spec.metrics.kv_cache_bytes_per_token * contextTokens)}
                 </span>
               </label>
-              <select value={compareId} onChange={(event) => setCompareId(event.target.value)} aria-label="Compare with another preset" className={SELECT}>
+              <select value={compareId} onChange={(event) => setCompareId(event.target.value)} aria-label="Compare with another model" className={SELECT}>
                 <option value="">Compare with…</option>
-                {presets
-                  .filter((entry) => entry.id !== activePreset)
-                  .map((entry) => (
-                    <option key={entry.id} value={entry.id}>
-                      {entry.id}
-                    </option>
-                  ))}
+                <optgroup label="Presets">
+                  {presets
+                    .filter((entry) => entry.id !== activePreset)
+                    .map((entry) => (
+                      <option key={entry.id} value={'preset:' + entry.id}>
+                        {entry.id}
+                      </option>
+                    ))}
+                </optgroup>
+                {registry.length ? (
+                  <optgroup label="My models">
+                    {registry.map((entry) => (
+                      <option key={entry.id} value={'registry:' + entry.id}>
+                        {entry.model_name}
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : null}
               </select>
               <button type="button" onClick={sendToken} className={PRIMARY}>
                 {journey ? <Square className="h-3 w-3" /> : <Send className="h-3 w-3" />}
@@ -770,11 +1044,60 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
             <RotateCcw className="h-3.5 w-3.5" />
             Reset view
           </button>
-          <button type="button" onClick={capture} className={SECONDARY} title="Save the current view as a PNG (without the labels)">
+          <button type="button" onClick={capture} className={SECONDARY} title="Save the current view as a PNG, with its names and details">
             <Camera className="h-3.5 w-3.5" />
             PNG
           </button>
+          {recording ? (
+            <button type="button" onClick={() => finishRecording(true)} className={PRIMARY + ' relative z-30'} title="Stop recording and save the video">
+              <Square className="h-3 w-3" />
+              Stop · {String(Math.floor(recordSeconds / 60)).padStart(2, '0')}:{String(recordSeconds % 60).padStart(2, '0')}
+            </button>
+          ) : (
+            <div ref={recordMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setRecordOpen((value) => !value)}
+                aria-haspopup="menu"
+                aria-expanded={recordOpen}
+                title="Record a video of the play"
+                className={SECONDARY}
+              >
+                <Video className="h-3.5 w-3.5" />
+                Record
+              </button>
+              {recordOpen ? (
+                <div role="menu" aria-label="Record a video" className="absolute right-0 top-full z-50 mt-1 w-72 rounded-lg border border-atlas-line bg-atlas-panel p-1 shadow-xl">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={!group}
+                    onClick={() => startRecording('layer')}
+                    className="block w-full rounded-md px-2.5 py-2 text-left transition hover:bg-zinc-800/70 disabled:opacity-40"
+                  >
+                    <div className="text-xs font-medium text-zinc-200">One layer</div>
+                    <div className="text-[11px] leading-snug text-zinc-500">
+                      The forward pass inside the selected layer, step by step.
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => startRecording('e2e')}
+                    className="block w-full rounded-md px-2.5 py-2 text-left transition hover:bg-zinc-800/70"
+                  >
+                    <div className="text-xs font-medium text-zinc-200">End to end</div>
+                    <div className="text-[11px] leading-snug text-zinc-500">
+                      One token up the tower, through every layer of the model.
+                    </div>
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          )}
+          {onFullscreen && !fullscreen && !recording ? <FullScreenButton onClick={onFullscreen} /> : null}
         </div>
+        {recordError ? <span className="w-full text-right text-[11px] text-rose-300">{recordError}</span> : null}
       </header>
 
       {level === 'tower' ? (
@@ -823,7 +1146,7 @@ export default function SceneView({ spec, selection, onChangeSelection, onOpenDe
       <div className="relative min-h-0 flex-1" onPointerMove={onPointerMove}>
         <div ref={hostRef} className="absolute inset-0" />
 
-        <Legend key={level + macro + (group?.id ?? '')} title={legend.title} lines={legend.lines} />
+        <Legend key={level + macro + (group?.id ?? '')} title={view.title} lines={view.lines} />
 
         {level === 'block' && !group ? (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-sm text-zinc-500">
